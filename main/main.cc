@@ -2,6 +2,7 @@
 #include "board.h"
 #include "cubee/device_bootstrap.h"
 #include "network.h"
+#include "cubee/maintenance.h"
 
 #include <esp_event.h>
 #include <esp_netif.h>
@@ -27,22 +28,27 @@ extern "C" void app_main() {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     auto& board = GetBoard();
-    ConnectNetwork(board);
-    ESP_ERROR_CHECK(livekit_system_init() == LIVEKIT_ERR_NONE ? ESP_OK : ESP_FAIL);
     static AudioService audio;
     auto* codec = board.GetAudioCodec();
     codec->RestoreVolume();
     SetCubeeSpeakerVolumeActual(codec->output_volume());
     audio.Initialize(codec);
+    cubee::maintenance::Start(audio);
+    ConnectNetwork(board);
+    ESP_ERROR_CHECK(livekit_system_init() == LIVEKIT_ERR_NONE ? ESP_OK : ESP_FAIL);
     audio.Start();
     board.Show("");
     if (xTaskCreate(RunDevice, "cubee", 16384, &audio, 4, nullptr) != pdPASS)
         abort();
 
     while (true) {
-        if (audio.TakeWake())
-            HandleCubeeWake();
-        ProcessVolumeCommand();
+        {
+            cubee::maintenance::Activity guard;
+            if (audio.TakeWake() && guard)
+                HandleCubeeWake();
+            if (guard)
+                ProcessVolumeCommand();
+        }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }

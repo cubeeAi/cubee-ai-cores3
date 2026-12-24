@@ -17,6 +17,10 @@ public:
     AudioService();
     void Initialize(AudioCodec* codec);
     void Start();
+    // 待确认镜像在启动音频任务前验证重采样器和本地唤醒模型。
+    bool SelfTest() {
+        return codec_ && (codec_->input_sample_rate() == 16000 || input_resampler_) && InitializeAudioEngine();
+    }
     bool EnableWakeWordDetection(bool enable);
     bool TakeWake() { return audio_engine_.TakeWake(); }
     // LiveKit 的输入适配帧：20 ms、16 kHz、单声道、有符号 16 位 PCM。

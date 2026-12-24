@@ -89,7 +89,7 @@ void* esp_mqtt_client_init(const esp_mqtt_client_config_t* config) {
     assert(!client_alive); client_alive=true; ++starts;
     assert(starts<=int(scenario.size()));
     assert(config->session.keepalive==40 && config->network.disable_auto_reconnect);
-    assert(config->outbox.limit==4096);
+    assert(config->outbox.limit==16384);
     return reinterpret_cast<void*>(1);
 }
 template<typename... Args> int esp_mqtt_client_register_event(Args...) { return ESP_OK; }
@@ -116,6 +116,13 @@ struct Reporter {
     void Flush(void*) {}
     void Published(int,bool) {}
 };
+namespace cubee::maintenance {
+bool Ready() { return true; }
+void Attach(void*) {}
+void Offline() {}
+void Dispatch(esp_mqtt_event_t*) {}
+void Published(int,bool) {}
+}
 namespace cubee {
 struct VoiceConnection { std::string session_id,room; };
 struct LivekitUplink {

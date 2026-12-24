@@ -54,6 +54,37 @@ python scripts/provision_cubee_device.py --port /dev/ttyACM0 --credentials "$HOM
 3. 选择家庭 Wi-Fi，输入密码。桌宠取得 IP 后才会保存并重启。配网窗口每次持续 10 分钟。
 4. 等屏幕进入待机，说 “Hi Jason”。初次连接需要校时和认证，排障时可用 `idf.py -p /dev/ttyACM0 monitor` 查看日志。
 
+## 实时诊断与固件升级
+
+### 查看诊断日志
+
+设备在线后，在平台写入 `diagnosticLogging`，例如下面的属性值。
+
+```json
+{"enabled": true, "categories": ["system", "network", "audio"]}
+```
+
+- `system` 每 30 秒记录运行时长和剩余堆内存，`network` 记录 MQTT 连接变化，`audio` 记录语音状态变化。固件只发送预设的状态信息，不采集语音内容、密钥和下载地址。原来的 `voiceTraceEnabled` 独立控制语音链路跟踪。
+- 默认关闭。启用后配置跨重启保留，日志通过 `cubee/{deviceId}/log` 发送。离线记录使用 256 KiB 的循环分区，恢复连接后限速补发。日志为 QoS 0，可能丢失，不能当作可靠审计记录。
+- 诊断结束后，保留相同的类别列表，把 `enabled` 改为 `false`。以设备遥测回报的实际值为准。
+
+### 从旧版迁移到 A/B 升级
+
+已有旧固件的板子需要先备份，再按首次安装步骤用 USB 完整烧录一次，让回滚引导程序、分区表、OTA 初始数据和唤醒模型配套生效。标准烧录清单不写 `factory_nvs`，不要整片擦除。仅替换 app 会沿用旧分区表，无法建立新的升级状态和日志分区。
+
+| 用途 | 起始地址 | 容量 |
+| --- | --- | --- |
+| A · `ota_0` | `0x20000` | 4032 KiB |
+| B · `ota_1` | `0x410000` | 4032 KiB |
+| 唤醒模型 | `0x800000` | 256 KiB |
+| `ota_state` | `0x840000` | 64 KiB |
+| `diag_log` | `0x850000` | 256 KiB |
+
+1. 发布新版本时递增 [PROJECT_VER](CMakeLists.txt)，构建并检查 `build/cubee_ai_cores3.bin` 未超过单槽容量。平台的 `MAIN / FIRMWARE` 使用这个单独的 app 镜像。模型、引导程序和分区表不随应用 OTA 更新。
+2. 使用与 [CoreS3 公钥](main/ota_signing_public.pem) 配对的私钥在仓库外签署平台升级清单。只有公钥随应用分发。设备通过已有 MQTT 连接报告 `versionInfo`，平台用内置的 `ota.switch` 下发手动升级，进度见 `otaProgress`。
+3. 保持设备供电并退出对话。升级会检查签名、兼容性和文件大小，经 HTTPS 下载至非活动槽并校验镜像摘要。升级期间暂停接受新的唤醒和普通控制。
+4. 重启后先做本地启动检查，包含音频初始化和唤醒模型加载。待确认的新镜像自检失败时触发回滚，联网后查看任务终态、实际槽位和版本。下载完成或接单成功都不能替代最终版本确认。
+
 ## 排障
 
 | 现象 | 优先检查 |
@@ -72,7 +103,7 @@ python scripts/provision_cubee_device.py --port /dev/ttyACM0 --credentials "$HOM
 | [CoreS3 硬件](main/boards/m5stack/core-s3) | 供电、I²C、音频、触摸和 LVGL 表情 |
 | [音频](main/audio) | 单路采集，待机检测、回声消除、语音活动检测和 PCM 播放 |
 | [Cubee 会话](main/cubee) | MQTT 认证、属性指令、语音建会、LiveKit、会话退出和遥测 |
-| [Cubee ESP SDK](third_party/cubee-sdk/components) | `cubee_identity` 读取只读身份，`cubee_provisioning` 提供离线页面和试连 |
+| [Cubee ESP SDK](third_party/cubee-sdk/components) | 出厂身份、离线配网、版本快照、签名 OTA 和持续诊断日志 |
 | [分区表](partitions.csv) · [依赖锁](dependencies.lock) | 固件布局和可重复构建依赖 |
 
 先构建再跑主机测试，以便测试使用已下载的 cJSON。主机需要 Python 3、GCC/G++、OpenSSL 开发库和 libopus。注意检查输出中的跳过项。
@@ -81,7 +112,7 @@ python scripts/provision_cubee_device.py --port /dev/ttyACM0 --credentials "$HOM
 python3 -m unittest discover -s scripts/tests -v
 ```
 
-主机测试覆盖协议、音量回滚、重复唤醒、媒体关停、表情、身份写入边界等。硬件验收时还应依次验证首次配网、唤醒后第一句话、扬声器回声、静音重启、告别后再次唤醒和路由器断线恢复。
+主机测试覆盖协议、音量回滚、重复唤醒、媒体关停、表情、身份写入边界等。硬件验收时还应依次验证首次配网、唤醒后第一句话、扬声器回声、静音重启、告别后再次唤醒和路由器断线恢复。再用测试设备验证日志开关、断网补报、A → B → A 升级和自检失败回滚。
 
 ## 来源与许可
 

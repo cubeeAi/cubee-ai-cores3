@@ -32,6 +32,7 @@ public:
     bool Submit(const std::string& json, esp_mqtt_client_handle_t client);
     // 原后台任务处理一个命令及当前值补报；失败后最多每秒重试一次入队。
     void Poll(esp_mqtt_client_handle_t client);
+    bool HasPendingCommand() const;
     uint32_t NextDelayMs() const;
     // 新采集操作在入口复制此值，既有采集按原选择收尾。
     bool enabled() const { return state_.enabled != 0; }

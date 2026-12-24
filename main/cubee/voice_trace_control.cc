@@ -1,4 +1,5 @@
 #include "voice_trace_control.h"
+#include "command_envelope.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -17,60 +18,6 @@ constexpr char kTag[] = "CubeeVoiceTrace";
 constexpr char kKey[] = "voice_trace";
 constexpr int64_t kRetryUs = 1000000;
 
-// 属性包只有信封和 payload 两层；解析前限制嵌套，保护 MQTT 回调的有限栈。
-bool WithinNestingBudget(std::string_view json) {
-    bool quoted = false, escaped = false;
-    int depth = 0;
-    for (char ch : json) {
-        if (quoted) {
-            if (escaped)
-                escaped = false;
-            else if (ch == '\\')
-                escaped = true;
-            else if (ch == '"')
-                quoted = false;
-        } else if (ch == '"')
-            quoted = true;
-        else if (ch == '{' || ch == '[') {
-            if (++depth > 4)
-                return false;
-        } else if (ch == '}' || ch == ']')
-            --depth;
-    }
-    return true;  // 其余 JSON 语法仍由 cJSON 统一判定。
-}
-
-// 拒绝同一对象的重复字段，保持与现有建会响应解析器相同的身份边界。
-bool UniqueObject(const cJSON* object) {
-    if (!cJSON_IsObject(object))
-        return false;
-    size_t count = 0;
-    for (auto* item = object->child; item; item = item->next) {
-        if (++count > 32 || !item->string)
-            return false;
-        for (auto* prior = object->child; prior != item; prior = prior->next) {
-            if (std::strcmp(prior->string, item->string) == 0)
-                return false;
-        }
-    }
-    return true;
-}
-
-// 请求身份只用于原样回执与去重，不从命令读取设备、租户或权限。
-bool ReadRequestId(const cJSON* root, std::string& value) {
-    const auto* item = cJSON_GetObjectItemCaseSensitive(root, "reqId");
-    if (!cJSON_IsString(item) || !item->valuestring)
-        return false;
-    const std::string_view text(item->valuestring);
-    if (text.empty() || text.size() > 128)
-        return false;
-    for (unsigned char ch : text) {
-        if (ch < 0x20 || ch == 0x7f)
-            return false;
-    }
-    value.assign(text);
-    return true;
-}
 }  // namespace
 
 void VoiceTraceControl::Load(const std::string& device_id) {
@@ -326,6 +273,12 @@ void VoiceTraceControl::Poll(esp_mqtt_client_handle_t client) {
             volume_actual_pending_ = false;
         }
     }
+}
+
+// 仅由消费命令的后台任务在 Poll 之后检查，避免升级打断在途操作。
+bool VoiceTraceControl::HasPendingCommand() const {
+    std::lock_guard lock(mutex_);
+    return active_.has_value() || !pending_.empty();
 }
 
 uint32_t VoiceTraceControl::NextDelayMs() const {

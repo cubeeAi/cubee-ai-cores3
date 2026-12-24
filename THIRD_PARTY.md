@@ -9,9 +9,11 @@
 
 ## Cubee ESP SDK
 
-[SDK v0.4.0 · 1591393](https://github.com/cubeeAi/cubee-device-esp-idf/tree/1591393ab9cbef2d68bca7a2bafba4dc7599f79b) 采用 [Apache-2.0](third_party/cubee-sdk/LICENSE)。只随仓库提供 [出厂身份](third_party/cubee-sdk/components/cubee_identity) 和 [Wi-Fi 配网](third_party/cubee-sdk/components/cubee_provisioning)。离线配网页源自上述 DeskPet 项目。
+[SDK v0.4.0 · 1591393](https://github.com/cubeeAi/cubee-device-esp-idf/tree/1591393ab9cbef2d68bca7a2bafba4dc7599f79b) 采用 [Apache-2.0](third_party/cubee-sdk/LICENSE)。最初引入 [出厂身份](third_party/cubee-sdk/components/cubee_identity) 和 [Wi-Fi 配网](third_party/cubee-sdk/components/cubee_provisioning)。离线配网页源自上述 DeskPet 项目。
 
-这两个组件的依赖声明在本仓库适配 ESP-IDF 6.1，配网依赖改用独立的 `espressif/cjson`。设备会话依然由 [Cubee 语音后台](main/cubee/device_bootstrap.cc) 维护，避免启动第二条 MQTT 连接。升级 SDK 时请保留本地 IDF 适配并重跑身份和配网测试。
+[SDK 095b99b](https://github.com/cubeeAi/cubee-device-esp-idf/tree/095b99b2a073049aa259bcf3dbc048ec47240d5f) 补充了 [版本快照](third_party/cubee-sdk/components/cubee_version)、[签名 OTA](third_party/cubee-sdk/components/cubee_ota) 和 [持续日志](third_party/cubee-sdk/components/cubee_log)，沿用 Apache-2.0。
+
+本仓库针对 ESP-IDF 6.1 调整了组件依赖和 cJSON 名称，哈希及公钥曲线检查改用 PSA Crypto 接口。设备会话由 [Cubee 语音后台](main/cubee/device_bootstrap.cc) 维护，[升级适配](main/cubee/maintenance.cc) 和 [诊断任务](main/cubee/diagnostics.cc) 共用同一 MQTT 连接。更新 SDK 时需保留这些适配并复测签名、断电恢复、回滚和离线日志。
 
 ## 媒体组件
 

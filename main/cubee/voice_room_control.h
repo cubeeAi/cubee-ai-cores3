@@ -23,6 +23,7 @@ public:
     void Finish(bool joined, bool failed);
     // 后台处理最新意图；发送调度使用零等待 MQTT 自定义事件。
     void Poll(esp_mqtt_client_handle_t client, bool desired);
+    bool HasPendingCommand() const;
     uint32_t NextDelayMs() const;
     // 以下方法仅由原 MQTT 任务调用，避免 enqueue 与业务锁反转及早到 PUBACK。
     void Schedule(esp_mqtt_client_handle_t client);

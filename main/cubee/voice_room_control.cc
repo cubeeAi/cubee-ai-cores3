@@ -269,6 +269,15 @@ void VoiceRoomControl::Published(int msg_id, bool deleted) {
     retry_after_us_ = 0;
 }
 
+// 仅由消费命令的后台任务在 Poll 之后检查，避免升级打断在途操作。
+bool VoiceRoomControl::HasPendingCommand() const {
+    std::lock_guard lock(mutex_);
+    for (const auto& command : commands_)
+        if (!command.req_id.empty() && !command.done)
+            return true;
+    return false;
+}
+
 uint32_t VoiceRoomControl::NextDelayMs() const {
     std::lock_guard lock(mutex_);
     if (!connected_)

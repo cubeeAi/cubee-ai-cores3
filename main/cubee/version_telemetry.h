@@ -9,6 +9,7 @@ namespace cubee {
 // Cubee 主固件版本快照；独立于诊断开关，共用现有 MQTT 和后台任务。
 class VersionTelemetry {
 public:
+    static const char* BootId();
     // MQTT 连接前读取一次本次启动的真实镜像、启动身份和硬件信息。
     void Initialize(const std::string& device_id);
     // 订阅确认后报告完整快照；同一次启动重连保留 bootId 和镜像事实。

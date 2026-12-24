@@ -204,6 +204,9 @@ std::string CreateReport() {
 }
 }  // namespace
 
+// 未配置升级公钥时，离线日志也与普通版本报告共用启动身份。
+const char* VersionTelemetry::BootId() { return Installed().boot_id.c_str(); }
+
 void VersionTelemetry::Initialize(const std::string& device_id) {
     topic_ = "cubee/" + device_id + "/telemetry";
     Installed();

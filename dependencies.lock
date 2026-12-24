@@ -1,4 +1,10 @@
 dependencies:
+  cubee_version:
+    dependencies: []
+    source:
+      path: third_party/cubee-sdk/components/cubee_version
+      type: local
+    version: 0.4.0
   espressif/cjson:
     component_hash: e788323270d90738662d66fffa910bfe1fba019bba087f01557e70c40485b469
     dependencies:
@@ -594,6 +600,7 @@ dependencies:
       type: local
     version: 0.9.0
 direct_dependencies:
+- cubee_version
 - espressif/cjson
 - espressif/esp-sr
 - espressif/esp_audio_codec
@@ -610,6 +617,6 @@ direct_dependencies:
 - lvgl/lvgl
 - tempotian/av_render
 - tempotian/media_lib_utils
-manifest_hash: c4ed0ac6db6d87bb1cc7050b06eb88de722748b7f1fe278823aeccc616d03b36
+manifest_hash: 38c22b7595382393005bcb761de3b8e8230143d86a62ed146818e5a31f2a10d8
 target: esp32s3
 version: 3.0.0

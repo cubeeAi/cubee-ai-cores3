@@ -26,6 +26,7 @@ int GetCubeeSpeakerVolumeActual();
 
 // 本地唤醒事件只允许发起连接。
 void HandleCubeeWake();
+bool CubeeCanUpdate();
 
 // 属性命令设置目标值，重复写相同值不触发新操作，不持久化。
 void SetCubeeVoiceRoomDesired(bool joined);

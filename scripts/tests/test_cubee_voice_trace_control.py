@@ -162,6 +162,11 @@ struct esp_mqtt_event_t {
     const char* data=nullptr;
 };
 void xEventGroupSetBits(int,int) {}
+namespace cubee::maintenance {
+struct Activity {};
+bool Route(const std::string&,void*,Activity&) {return false;}
+void Submitted() {}
+}
 struct InboxHarness {
     cubee::VoiceTraceControl& trace_;
     struct RoomSchedule { void Schedule(void*) {} } room_;
