@@ -1,0 +1,13 @@
+dependencies:
+  espressif/media_lib_sal:
+    require: public
+    version: ~0.9
+description: Media Library Utilities
+documentation: https://github.com/espressif/esp-webrtc-solution/tree/main/components/media_lib_utils/README.md
+issues: https://github.com/espressif/esp-webrtc-solution/issues
+tags:
+- Multimedia
+- Utilities
+- System
+url: https://github.com/espressif/esp-webrtc-solution/tree/main/components/media_lib_utils
+version: 0.9.0

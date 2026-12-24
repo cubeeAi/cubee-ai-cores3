@@ -1,0 +1,17 @@
+menu "Cubee AI CoreS3"
+config BOARD_TYPE_M5STACK_CORE_S3
+    bool
+    default y
+    depends on IDF_TARGET_ESP32S3
+config CUBEE_DEVICE_AUTH_VALIDATION
+    bool
+    default y
+    depends on BOARD_TYPE_M5STACK_CORE_S3
+    select USE_DEVICE_AEC
+    select USE_AUDIO_PROCESSOR
+    select MQTT_REPORT_DELETED_MESSAGES
+config USE_AUDIO_PROCESSOR
+    bool
+config USE_DEVICE_AEC
+    bool
+endmenu

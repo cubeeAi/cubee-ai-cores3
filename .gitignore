@@ -1,0 +1,22 @@
+/build*/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/private/
+/.local/
+.env*
+*.bin
+*.log
+*.elf
+*.map
+*.csv.local
+__pycache__/
+.venv/
+.vscode/
+.cache/
+.DS_Store
+
+# 设备身份只在开发机本地使用
+/device.json
+/credentials.json
+/factory_nvs.csv

@@ -1,0 +1,23 @@
+dependencies:
+  espressif/cjson: ==1.7.19~2
+  espressif/esp-sr: ==2.4.7
+  espressif/esp_audio_codec: ==2.5.0
+  espressif/esp_audio_effects: ==1.3.0~1
+  espressif/esp_capture: ==1.0.2
+  espressif/esp_codec_dev: ==1.6.2
+  espressif/esp_lcd_ili9341: ==2.1.0
+  espressif/esp_lvgl_port: ==2.9.0
+  espressif/gmf_audio: ==1.0.1~1
+  espressif/gmf_core: ==1.0.2
+  espressif/mqtt: ==1.1.0
+  lvgl/lvgl: ==9.5.0
+  livekit/livekit:
+    version: ==0.3.11
+    override_path: ../third_party/livekit
+  tempotian/av_render:
+    version: ==1.0.0
+    override_path: ../third_party/av_render
+  tempotian/media_lib_utils:
+    version: ==0.9.0
+    override_path: ../third_party/media_lib_utils
+  idf: '>=6.1.0,<6.2'
