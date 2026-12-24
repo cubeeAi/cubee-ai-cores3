@@ -1,8 +1,0 @@
-version: "0.4.0"
-description: "Cubee device protocol core and network recovery for ESP-IDF"
-targets:
-  - esp32c3
-  - esp32
-  - esp32s3
-dependencies:
-  idf: ">=6.1.0,<6.2"

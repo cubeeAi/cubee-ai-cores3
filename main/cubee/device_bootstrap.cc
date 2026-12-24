@@ -139,7 +139,10 @@ private:
         config.on_response = [](void* ctx, const cubee_message_t* m) {
             return static_cast<DeviceBootstrap*>(ctx)->ReceiveResponse(*m);
         };
-        if (cubee_session_create(&config, &session_) != CUBEE_OK)
+        // 不接受历史控制或降级订阅；永久拒绝时等待用户重新启动会话。
+        const cubee_session_policy_t policy{
+            .drop_retained = true, .require_qos1 = true, .report_rejection = true};
+        if (cubee_session_create_with_policy(&config, &policy, &session_) != CUBEE_OK)
             return false;
         auto* device = cubee_session_device(session_);
         cubee_route_t ota{};

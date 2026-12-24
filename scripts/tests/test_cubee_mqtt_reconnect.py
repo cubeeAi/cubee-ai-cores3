@@ -19,7 +19,7 @@ class MqttSessionTest(unittest.TestCase):
             path = Path(tmp)
             subprocess.run(['gcc','-c',json/'cJSON.c','-o',path/'json.o'],check=True)
             subprocess.run(['g++','-std=c++17','-pthread','-Wall','-Wextra','-Werror',
-                            '-I',SDK/'tests','-I',CORE/'include','-I',SESSION/'include','-I',json,
+                            '-I',SDK/'tests/adapter_stubs','-I',CORE/'include','-I',SESSION/'include','-I',json,
                             *sorted((CORE/'src/core').glob('*.cpp')), SESSION/'src/session.cpp',
                             SDK/'tests/session.cpp',path/'json.o','-o',path/'session'],check=True)
             subprocess.run([path/'session'],check=True,timeout=20)

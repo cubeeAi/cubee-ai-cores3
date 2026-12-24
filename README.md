@@ -26,11 +26,13 @@
 使用 ESP-IDF **v6.1.0** 的开发终端，确认 `idf.py --version` 输出为 v6.1。首次构建需要联网下载锁定版本的组件。
 
 ```bash
-git clone https://github.com/cubeeAi/cubee-ai-cores3.git
+git clone --recurse-submodules https://github.com/cubeeAi/cubee-ai-cores3.git
 cd cubee-ai-cores3
 idf.py build
 idf.py -p /dev/ttyACM0 flash
 ```
+
+已有工作区在拉取代码后运行 `git submodule update --init --recursive`，让共享 SDK 与当前固件锁定的提交一致。
 
 工程已指定 `esp32s3`。完整烧录包含引导程序、分区表、OTA 初始数据、应用和唤醒模型。只刷应用可能导致本地唤醒不可用。首次安装会替换原固件和分区表，有旧系统数据的设备请先备份。
 

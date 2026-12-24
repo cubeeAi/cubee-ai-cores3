@@ -99,8 +99,8 @@ cubee_result_t VoiceTraceControl::Validate(void*, const cubee_message_t* m) {
 
 cubee_status_t VoiceTraceControl::Register(cubee_device_t* device, VoiceRoomControl& room) {
     room_ = &room;
-    const cubee_route_t route{"writeProperty", this, Validate, Execute, nullptr, Intent};
-    return cubee_device_register_command(device, &route);
+    const cubee_route_t route{"writeProperty", this, Validate, Execute, nullptr};
+    return cubee_device_register_command_with_intent(device, &route, Intent);
 }
 
 // 只有先前已通过 SDK 接单的消息才会到达这里。异步写入在实际完成时交回句柄。

@@ -624,6 +624,6 @@ direct_dependencies:
 - lvgl/lvgl
 - tempotian/av_render
 - tempotian/media_lib_utils
-manifest_hash: 4f3b9d3fe0078c0d04e521306c9fca533c152fbe01ab96f2ef17229dada48961
+manifest_hash: 32e378a377b0c5d6239308ee15191a192e2691ae693efe2adf73625fc1e5b56e
 target: esp32s3
 version: 3.0.0
