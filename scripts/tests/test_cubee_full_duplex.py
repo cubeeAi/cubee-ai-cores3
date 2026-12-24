@@ -47,8 +47,7 @@ struct Link {
     struct Sink { std::atomic<bool> active{true},failed{false}; } sink;
     void* renderer=this;
     int observed=0;
-    struct Pending { std::string request, output; } interrupt;
-    std::string latest_output, latest_sender;
+    std::string latest_output;
     bool output_generating=false;
     void ObserveOutput(const Result& result,Packet) {
         if(result.output_started && !sink.failed) { assert(audio.starts==1); ++observed; }
@@ -67,9 +66,8 @@ int main() {
     link.Apply({false,true});
     assert(link.sink.active && link.audio.starts==1 && link.source.active && link.observed==1);
     assert(operations=="CSFRO");
-    link.interrupt={"old-request","old"};
     link.Apply({false,true,"newer"});
-    assert(link.interrupt.request.empty() && link.latest_output=="newer" && link.output_generating);
+    assert(link.latest_output=="newer" && link.output_generating);
     link.Apply({false,false,"newer",true});
     assert(!link.output_generating);
     Link failed;

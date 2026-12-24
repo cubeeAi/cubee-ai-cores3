@@ -2,7 +2,6 @@
 #include <optional>
 #include "audio_service.h"
 #include "board.h"
-#include "cubee_identity.h"
 #include "livekit_uplink.h"
 #include "maintenance.h"
 #include "network.h"
@@ -45,7 +44,6 @@ struct VoiceControl {
     EventGroupHandle_t events = xEventGroupCreate();
     std::atomic<int> speaker_volume{-1};
     std::atomic<bool> desired{false};
-    std::atomic<unsigned> interrupt_source{0};
     std::atomic<CubeeVoiceState> state{CubeeVoiceState::kStarting};
 };
 
@@ -69,25 +67,24 @@ public:
     void Run(AudioService& audio, const std::function<void(CubeeVoiceState)>& on_state) {
         events_ = Control().events;
         if (!session_) {
-            if (cubee_identity_load("CUAIJHKHGYTH", &identity_) != ESP_OK) {
+            cubee_session_config_t config{};
+            if (!cubee::maintenance::ConfigureSession(config)) {
                 ESP_LOGE(kTag, "Missing or invalid CoreS3 factory identity");
                 on_state(CubeeVoiceState::kMissingIdentity);
                 return;
             }
             if (!SyncTime()) {
-                cubee_identity_clear(&identity_);
                 ESP_LOGE(kTag, "TIME_SYNC_FAILED");
                 return;
             }
-            device_id_ = identity_.device_id;
+            device_id_ = config.device_id;
             trace_.Load();
             ConfigureSpeakerVolumeControl();
             telemetry_.SetVoiceRoomJoined(false);
             if (!cubee::maintenance::Ready())
                 versions_.Initialize();
-            if (!StartSession()) {
+            if (!StartSession(config)) {
                 ESP_LOGE(kTag, "MQTT_INIT_FAILED");
-                cubee_identity_clear(&identity_);
                 return;
             }
         } else {
@@ -126,12 +123,7 @@ public:
     }
 
 private:
-    bool StartSession() {
-        cubee_session_config_t config{};
-        config.device_id = identity_.device_id;
-        config.secret = identity_.secret;
-        config.host = identity_.mqtt_host[0] ? identity_.mqtt_host : "mqtt.cubee.chat";
-        config.port = identity_.mqtt_port ? identity_.mqtt_port : 8883;
+    bool StartSession(cubee_session_config_t& config) {
         config.ctx = this;
         config.clock_ms = [](void*) -> uint64_t { return cubee::maintenance::UtcMs(); };
         config.wake = [](void*) { xEventGroupSetBits(Control().events, kCommand); };
@@ -162,15 +154,16 @@ private:
         return true;
     }
 
-    // SDK 完成精确主题、分片和信封校验。只接收本次请求的响应，不在网络任务解析令牌。
+    // 回调结束后 SDK 释放 JSON 树。只交接已校验的业务字段，避免再复制并解析含令牌的报文。
     bool ReceiveResponse(const cubee_message_t& response) {
-        if (strcmp(response.type, "startVoiceSession"))
-            return false;
         std::lock_guard lock(message_mutex_);
         if (!awaiting_epoch_ || awaiting_epoch_ != cubee::Session() ||
-            awaiting_id_ != response.req_id || !incoming_.empty())
+            incoming_status_ != cubee::ResponseResult::kUnrelated)
             return false;
-        incoming_.assign(response.wire, response.size);
+        incoming_status_ = cubee::ParseVoiceConnection(response, device_id_, awaiting_id_,
+                                                       time(nullptr), incoming_);
+        if (incoming_status_ == cubee::ResponseResult::kUnrelated)
+            return false;
         xEventGroupSetBits(events_, kResponse);
         return true;
     }
@@ -345,7 +338,7 @@ private:
             const bool user_exit = remote_exit || !Control().desired.load();
             if (remote_exit)
                 Control().desired.store(false);
-            // 由后台会话任务关闭采集和 SDK，触摸回调永远不等待此过程。
+            // 由后台会话任务关闭采集和 SDK，主任务无需等待此过程。
             room_.Begin();
             on_state(CubeeVoiceState::kDisconnecting);
             uplink.Stop();
@@ -441,9 +434,6 @@ private:
         }
         xEventGroupClearBits(events_, kMediaControl);
         if (media_) {
-            const auto interrupt_source = Control().interrupt_source.exchange(0);
-            if (interrupt_source)
-                media_->RequestInterrupt(interrupt_source == 2);
             media_->Poll();
             CheckRoomIdle();
             if (media_->EndRequested()) {
@@ -513,7 +503,7 @@ private:
         const bool result = WaitForConnection(connection);
         std::lock_guard lock(message_mutex_);
         awaiting_epoch_ = 0;
-        incoming_.clear();
+        incoming_ = {};
         return result;
     }
 
@@ -521,7 +511,8 @@ private:
         for (unsigned retry = 0; retry < 3; ++retry) {
             {
                 std::lock_guard lock(message_mutex_);
-                incoming_.clear();
+                incoming_ = {};
+                incoming_status_ = cubee::ResponseResult::kUnrelated;
                 awaiting_id_ = request_id_;
                 awaiting_epoch_ = epoch_;
                 xEventGroupClearBits(events_, kResponse);
@@ -550,14 +541,17 @@ private:
                 xEventGroupClearBits(events_, kUserChanged);
                 if (!(bits & kResponse))
                     break;
-                std::string message;
-                {
-                    std::lock_guard lock(message_mutex_);
-                    message.swap(incoming_);
-                    xEventGroupClearBits(events_, kResponse);
+                std::lock_guard lock(message_mutex_);
+                xEventGroupClearBits(events_, kResponse);
+                auto result = incoming_status_;
+                if (result == cubee::ResponseResult::kValid) {
+                    // 媒体任务可能被阻塞，使用令牌前再次核对剩余有效期。
+                    const auto now = time(nullptr);
+                    if (now < 1704067200 || incoming_.expires_epoch <= now + 5)
+                        result = cubee::ResponseResult::kInvalid;
+                    else
+                        connection = std::move(incoming_);
                 }
-                auto result = cubee::ParseVoiceConnection(message, device_id_, request_id_,
-                                                          time(nullptr), connection);
                 if (result == cubee::ResponseResult::kValid)
                     return true;
                 if (result != cubee::ResponseResult::kUnrelated) {
@@ -571,13 +565,14 @@ private:
     }
 
     EventGroupHandle_t events_ = nullptr;
-    cubee_identity_t identity_{};
     cubee_session_t* session_ = nullptr;
     uint64_t epoch_ = 0;
     std::string device_id_, request_id_, request_;
     std::mutex message_mutex_;
     uint64_t awaiting_epoch_ = 0;
-    std::string awaiting_id_, incoming_;
+    std::string awaiting_id_;
+    cubee::VoiceConnection incoming_;
+    cubee::ResponseResult incoming_status_ = cubee::ResponseResult::kUnrelated;
     cubee::VoiceConnection connection_;
     cubee::RssiTelemetry telemetry_;
     cubee::VoiceTraceControl trace_;
@@ -663,13 +658,3 @@ void SetCubeeSpeakerVolumeActual(int volume) {
 }
 
 int GetCubeeSpeakerVolumeActual() { return Control().speaker_volume.load(); }
-
-// 输入回调只唤醒原后台，不持有房间指针或执行 codec/网络 I/O。
-bool RequestCubeeVoiceInterrupt(CubeeInterruptSource source) {
-    auto& control = Control();
-    if (!control.events || !control.desired.load())
-        return false;
-    control.interrupt_source.store(static_cast<unsigned>(source));
-    xEventGroupSetBits(control.events, kMediaControl);
-    return true;
-}

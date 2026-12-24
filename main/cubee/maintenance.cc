@@ -1,15 +1,16 @@
 #include "maintenance.h"
 #include <esp_log.h>
 #include <esp_ota_ops.h>
+#include <cubee_identity.h>
 #include <psa/crypto.h>
 #include <sys/time.h>
 #include <atomic>
 #include <memory>
 #include "audio_service.h"
-#include "cubee_identity.h"
 #include "cubee_ota.h"
 #include "device_bootstrap.h"
 #include "diagnostics.h"
+#include "product.h"
 #include "transport.h"
 #include "version_telemetry.h"
 
@@ -18,7 +19,7 @@ extern const char signing_key[] asm("_binary_ota_signing_public_pem_start");
 namespace cubee::maintenance {
 namespace {
 constexpr char tag[] = "CoreMaintenance";
-std::string device;
+cubee_identity_t identity{};
 bool ready = false;
 // 普通操作可并发；独占状态从接单一直保持到 SDK 结束或重启。
 std::atomic<int> users{0};
@@ -45,10 +46,10 @@ bool InitOta(AudioService& audio) {
     if (!*signing_key || psa_crypto_init() != PSA_SUCCESS)
         return false;
     cubee_ota_config_t config{};
-    config.device_id = device.c_str();
-    config.product_key = "CUAIJHKHGYTH";
-    config.hardware_model = "CB-VRB-001";
-    config.chip_model = "ESP32-S3";
+    config.device_id = identity.device_id;
+    config.product_key = kProductKey;
+    config.hardware_model = kHardwareModel;
+    config.chip_model = kChipModel;
     config.public_key_pem = signing_key;
     config.slot_limit = 0x3f0000;
     config.ctx = &audio;
@@ -60,15 +61,31 @@ bool InitOta(AudioService& audio) {
     config.self_test = [](void* ctx) { return static_cast<AudioService*>(ctx)->SelfTest(); };
     return cubee_ota_init(&config);
 }
+const cubee_identity_t* Identity() {
+    // 上电自检和首次启动 MQTT 依次调用。仅首次未读到身份时允许后续重试。
+    if (!identity.device_id[0] && cubee_identity_load(kProductKey, &identity) != ESP_OK) {
+        cubee_identity_clear(&identity);
+        return nullptr;
+    }
+    return &identity;
+}
+
 }  // namespace
 
+bool ConfigureSession(cubee_session_config_t& config) {
+    const auto* id = Identity();
+    if (!id)
+        return false;
+    config.device_id = id->device_id;
+    config.secret = id->secret;
+    config.host = id->mqtt_host[0] ? id->mqtt_host : "mqtt.cubee.chat";
+    config.port = id->mqtt_port ? id->mqtt_port : 8883;
+    return true;
+}
+
 void Start(AudioService& audio) {
-    cubee_identity_t identity{};
-    if (cubee_identity_load("CUAIJHKHGYTH", &identity) == ESP_OK) {
-        device = identity.device_id;
-    }
-    cubee_identity_clear(&identity);
-    ready = !device.empty() && InitOta(audio);
+    const auto* id = Identity();
+    ready = id && InitOta(audio);
     if (!ready) {
         ESP_LOGW(tag, "OTA disabled: check identity, signing key and ota_state");
         esp_ota_img_states_t state;
@@ -78,8 +95,8 @@ void Start(AudioService& audio) {
             abort();
         }
     }
-    if (!device.empty())
-        StartDiagnostics(device.c_str(),
+    if (id)
+        StartDiagnostics(id->device_id,
                          ready ? cubee_ota_version()->boot_id : VersionTelemetry::BootId());
 }
 

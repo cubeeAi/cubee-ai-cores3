@@ -151,13 +151,11 @@ int main(int argc,char** argv) {
 
 
 class AudioSchedulerTest(unittest.TestCase):
-    def test_cubee_variant_default_preserves_required_device_aec(self):
-        """标准入口必须选择与 Cubee Kconfig 强制项一致的设备 AEC。"""
-        config = (ROOT / 'main/Kconfig.projbuild').read_text()
-        self.assertIn('select USE_DEVICE_AEC', config)
-        self.assertIn('select USE_AUDIO_PROCESSOR', config)
+    def test_cores3_preserves_aec_reference(self):
+        config = (ROOT / 'main/boards/m5stack/core-s3/config.h').read_text()
+        self.assertIn('#define AUDIO_INPUT_REFERENCE true', config)
 
-    def test_decode_precedes_encode_without_changing_other_targets(self):
+    def test_decode_precedes_encode_on_cores3(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             source = (ROOT / 'third_party/livekit/core/system.c').read_text()
@@ -174,13 +172,7 @@ typedef struct { unsigned stack_size; uint8_t priority,core_id; bool stack_in_ex
 int main() {
     media_lib_thread_cfg_t enc={0},dec={0};
     media_lib_scheduler("aenc_0",&enc); media_lib_scheduler("Adec",&dec);
-#if CONFIG_CUBEE_DEVICE_AUTH_VALIDATION && CONFIG_IDF_TARGET_ESP32S3
     assert(enc.core_id==1 && enc.priority==4 && dec.core_id==1 && dec.priority==6);
-#elif CONFIG_CUBEE_DEVICE_AUTH_VALIDATION
-    assert(enc.core_id==1 && enc.priority==10 && dec.core_id==0 && dec.priority==5);
-#else
-    assert(enc.core_id==1 && enc.priority==10 && dec.core_id==0 && dec.priority==15);
-#endif
     esp_capture_thread_schedule_cfg_t cap={0};
     capture_scheduler("aenc_0",&cap);
     assert(cap.stack_in_ext && cap.core_id==enc.core_id && cap.priority==enc.priority);
@@ -188,14 +180,9 @@ int main() {
 }
 '''
             (path / 'scheduler.c').write_text(driver, encoding='utf-8')
-            for cubee, s3 in ((1, 1), (1, 0), (0, 1)):
-                subprocess.run([
-                    'gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    f'-DCONFIG_CUBEE_DEVICE_AUTH_VALIDATION={cubee}',
-                    f'-DCONFIG_IDF_TARGET_ESP32S3={s3}', str(path / 'scheduler.c'),
-                    '-o', str(path / 'scheduler'),
-                ], check=True, text=True)
-                subprocess.run([path / 'scheduler'], check=True, timeout=5)
+            subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                            str(path / 'scheduler.c'), '-o', str(path / 'scheduler')], check=True)
+            subprocess.run([path / 'scheduler'], check=True, timeout=5)
 
 
 class OpusCaptureProfileTest(unittest.TestCase):

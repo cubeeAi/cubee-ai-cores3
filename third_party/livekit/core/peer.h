@@ -77,12 +77,6 @@ typedef struct {
     /// Invoked when an audio frame is received.
     void (*on_audio_frame)(esp_peer_audio_frame_t* frame, void *ctx);
 
-    /// Invoked when information about an incoming video stream is available.
-    void (*on_video_info)(esp_peer_video_stream_info_t* info, void *ctx);
-
-    /// Invoked when a video frame is received.
-    void (*on_video_frame)(esp_peer_video_frame_t* frame, void *ctx);
-
     /// Context pointer passed to the handlers.
     void *ctx;
 } peer_options_t;
@@ -105,10 +99,6 @@ peer_err_t peer_send_data_packet(peer_handle_t handle, const livekit_pb_data_pac
 /// Sends an audio frame to the remote peer.
 /// @warning Only use on publisher peer.
 peer_err_t peer_send_audio(peer_handle_t handle, esp_peer_audio_frame_t* frame);
-
-/// Sends a video frame to the remote peer.
-/// @warning Only use on publisher peer.
-peer_err_t peer_send_video(peer_handle_t handle, esp_peer_video_frame_t* frame);
 
 #ifdef __cplusplus
 }

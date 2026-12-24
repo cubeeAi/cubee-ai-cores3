@@ -18,41 +18,22 @@
 #include <esp_log.h>
 #include "esp_peer.h"
 #include "engine.h"
-#include "rpc_manager.h"
-#include "data_stream_reader.h"
-#include "data_stream_writer.h"
 #include "system.h"
 #include "livekit.h"
 
 static const char *TAG = "livekit";
 
 typedef struct {
-    rpc_manager_handle_t rpc_manager;
-    data_stream_reader_handle_t data_stream_reader;
-    data_stream_writer_handle_t data_stream_writer;
     engine_handle_t engine;
     livekit_room_options_t options;
     livekit_connection_state_t state;
 } livekit_room_t;
 
-static bool send_reliable_packet(const livekit_pb_data_packet_t* packet, void *ctx)
-{
-    livekit_room_t *room = (livekit_room_t *)ctx;
-    return engine_send_data_packet(room->engine, packet, true) == ENGINE_ERR_NONE;
-}
-
-static void on_rpc_result(const livekit_rpc_result_t* result, void* ctx)
-{
-    livekit_room_t *room = (livekit_room_t *)ctx;
-    if (room->options.on_rpc_result != NULL) {
-        room->options.on_rpc_result(result, room->options.ctx);
-    }
-}
-
 static void on_user_packet(const livekit_pb_user_packet_t* packet, const char* sender_identity, void* ctx)
 {
     livekit_room_t *room = (livekit_room_t *)ctx;
-    if (room->options.on_data_received == NULL) {
+    // 空的 protobuf bytes 字段可能解码为空指针，不交给控制消息处理器。
+    if (room->options.on_data_received == NULL || packet->payload == NULL) {
         return;
     }
     livekit_data_received_t data = {
@@ -93,27 +74,8 @@ static void populate_media_options(
         media_options->audio_info.sample_rate = pub_options->audio_encode.sample_rate;
         media_options->audio_info.channel = pub_options->audio_encode.channel_count;
     }
-    if (pub_options->kind & LIVEKIT_MEDIA_TYPE_VIDEO) {
-        media_options->video_dir |= ESP_PEER_MEDIA_DIR_SEND_ONLY;
-        esp_peer_video_codec_t codec = ESP_PEER_VIDEO_CODEC_NONE;
-        switch (pub_options->video_encode.codec) {
-            case LIVEKIT_VIDEO_CODEC_H264:
-                codec = ESP_PEER_VIDEO_CODEC_H264;
-                break;
-            default:
-                ESP_LOGE(TAG, "Unsupported video codec");
-                break;
-        }
-        media_options->video_info.codec = codec;
-        media_options->video_info.width = pub_options->video_encode.width;
-        media_options->video_info.height = pub_options->video_encode.height;
-        media_options->video_info.fps = pub_options->video_encode.fps;
-    }
     if (sub_options->kind & LIVEKIT_MEDIA_TYPE_AUDIO) {
         media_options->audio_dir |= ESP_PEER_MEDIA_DIR_RECV_ONLY;
-    }
-    if (sub_options->kind & LIVEKIT_MEDIA_TYPE_VIDEO) {
-        media_options->video_dir |= ESP_PEER_MEDIA_DIR_RECV_ONLY;
     }
     media_options->capturer = pub_options->capturer;
     media_options->renderer = sub_options->renderer;
@@ -130,30 +92,9 @@ static void on_eng_state_changed(livekit_connection_state_t state, void *ctx)
 
 static void on_eng_data_packet(livekit_pb_data_packet_t* packet, void *ctx)
 {
-    livekit_room_t *room = (livekit_room_t *)ctx;
-    switch (packet->which_value) {
-        case LIVEKIT_PB_DATA_PACKET_USER_TAG:
-            on_user_packet(&packet->value.user, packet->participant_identity, ctx);
-            break;
-        case LIVEKIT_PB_DATA_PACKET_RPC_REQUEST_TAG:
-        case LIVEKIT_PB_DATA_PACKET_RPC_ACK_TAG:
-        case LIVEKIT_PB_DATA_PACKET_RPC_RESPONSE_TAG:
-            rpc_manager_handle_packet(room->rpc_manager, packet);
-            break;
-        case LIVEKIT_PB_DATA_PACKET_STREAM_HEADER_TAG:
-            data_stream_reader_handle_header(room->data_stream_reader,
-                packet->value.stream_header, packet->participant_identity);
-            break;
-        case LIVEKIT_PB_DATA_PACKET_STREAM_CHUNK_TAG:
-            data_stream_reader_handle_chunk(room->data_stream_reader,
-                packet->value.stream_chunk);
-            break;
-        case LIVEKIT_PB_DATA_PACKET_STREAM_TRAILER_TAG:
-            data_stream_reader_handle_trailer(room->data_stream_reader,
-                packet->value.stream_trailer);
-            break;
-        default:
-            break;
+    // CoreS3 的控制和播放统计只使用 LiveKit UserPacket。
+    if (packet->which_value == LIVEKIT_PB_DATA_PACKET_USER_TAG) {
+        on_user_packet(&packet->value.user, packet->participant_identity, ctx);
     }
 }
 
@@ -217,9 +158,8 @@ livekit_err_t livekit_room_create(livekit_room_handle_t *handle, const livekit_r
         ESP_LOGE(TAG, "Encode options must be set for audio publishing");
         return LIVEKIT_ERR_INVALID_ARG;
     }
-    if ((options->publish.kind & LIVEKIT_MEDIA_TYPE_VIDEO) &&
-        options->publish.video_encode.codec == LIVEKIT_VIDEO_CODEC_NONE) {
-        ESP_LOGE(TAG, "Encode options must be set for video publishing");
+    if (options->publish.kind > LIVEKIT_MEDIA_TYPE_AUDIO ||
+        options->subscribe.kind > LIVEKIT_MEDIA_TYPE_AUDIO) {
         return LIVEKIT_ERR_INVALID_ARG;
     }
 
@@ -242,44 +182,14 @@ livekit_err_t livekit_room_create(livekit_room_handle_t *handle, const livekit_r
         .ctx = room
     };
 
-    int ret = LIVEKIT_ERR_OTHER;
-    do {
-        room->engine = engine_init(&eng_options);
-        if (room->engine == NULL) {
-            ESP_LOGE(TAG, "Failed to create engine");
-            ret = LIVEKIT_ERR_ENGINE;
-            break;
-        }
-        rpc_manager_options_t rpc_manager_options = {
-            .on_result = on_rpc_result,
-            .send_packet = send_reliable_packet,
-            .ctx = room
-        };
-        if (rpc_manager_create(&room->rpc_manager, &rpc_manager_options) != RPC_MANAGER_ERR_NONE) {
-            ESP_LOGE(TAG, "Failed to create RPC manager");
-            ret = LIVEKIT_ERR_OTHER;
-            break;
-        }
-        if (data_stream_reader_create(&room->data_stream_reader) != DATA_STREAM_READER_ERR_NONE) {
-            ESP_LOGE(TAG, "Failed to create data stream reader");
-            ret = LIVEKIT_ERR_OTHER;
-            break;
-        }
-        data_stream_writer_options_t writer_options = {
-            .send_packet = send_reliable_packet,
-            .ctx = room
-        };
-        if (data_stream_writer_create(&room->data_stream_writer, &writer_options) != DATA_STREAM_WRITER_ERR_NONE) {
-            ESP_LOGE(TAG, "Failed to create data stream writer");
-            ret = LIVEKIT_ERR_OTHER;
-            break;
-        }
-        *handle = (livekit_room_handle_t)room;
-        return LIVEKIT_ERR_NONE;
-    } while (0);
-
-    free(room);
-    return ret;
+    room->engine = engine_init(&eng_options);
+    if (!room->engine) {
+        ESP_LOGE(TAG, "Failed to create engine");
+        free(room);
+        return LIVEKIT_ERR_ENGINE;
+    }
+    *handle = (livekit_room_handle_t)room;
+    return LIVEKIT_ERR_NONE;
 }
 
 livekit_err_t livekit_room_destroy(livekit_room_handle_t handle)
@@ -290,9 +200,6 @@ livekit_err_t livekit_room_destroy(livekit_room_handle_t handle)
     }
     livekit_room_close(handle);
     engine_destroy(room->engine);
-    rpc_manager_destroy(room->rpc_manager);
-    data_stream_reader_destroy(room->data_stream_reader);
-    data_stream_writer_destroy(room->data_stream_writer);
     free(room);
     return LIVEKIT_ERR_NONE;
 }
@@ -412,107 +319,6 @@ livekit_err_t livekit_room_publish_data(livekit_room_handle_t handle, livekit_da
         return LIVEKIT_ERR_ENGINE;
     }
     free(bytes_array);
-    return LIVEKIT_ERR_NONE;
-}
-
-livekit_err_t livekit_room_rpc_register(livekit_room_handle_t handle, const char* method, livekit_rpc_handler_t handler)
-{
-    if (handle == NULL || method == NULL || handler == NULL) {
-        return LIVEKIT_ERR_INVALID_ARG;
-    }
-    livekit_room_t *room = (livekit_room_t *)handle;
-
-    if (rpc_manager_register(room->rpc_manager, method, handler) != RPC_MANAGER_ERR_NONE) {
-        ESP_LOGE(TAG, "Failed to register RPC method '%s'", method);
-        return LIVEKIT_ERR_INVALID_STATE;
-    }
-    return LIVEKIT_ERR_NONE;
-}
-
-livekit_err_t livekit_room_rpc_unregister(livekit_room_handle_t handle, const char* method)
-{
-    if (handle == NULL || method == NULL) {
-        return LIVEKIT_ERR_INVALID_ARG;
-    }
-    livekit_room_t *room = (livekit_room_t *)handle;
-
-    if (rpc_manager_unregister(room->rpc_manager, method) != RPC_MANAGER_ERR_NONE) {
-        ESP_LOGE(TAG, "Failed to unregister RPC method '%s'", method);
-        return LIVEKIT_ERR_INVALID_STATE;
-    }
-    return LIVEKIT_ERR_NONE;
-}
-
-livekit_err_t livekit_room_data_stream_topic_register(livekit_room_handle_t handle, const char* topic, const livekit_data_stream_handler_t* handler)
-{
-    if (handle == NULL || topic == NULL || handler == NULL || handler->on_recv == NULL) {
-        return LIVEKIT_ERR_INVALID_ARG;
-    }
-    livekit_room_t *room = (livekit_room_t *)handle;
-
-    data_stream_reader_err_t err = data_stream_reader_register(room->data_stream_reader, topic, handler);
-    if (err != DATA_STREAM_READER_ERR_NONE) {
-        ESP_LOGE(TAG, "Failed to register data stream handler for topic '%s'", topic);
-        return err == DATA_STREAM_READER_ERR_FULL ? LIVEKIT_ERR_NO_MEM : LIVEKIT_ERR_OTHER;
-    }
-    return LIVEKIT_ERR_NONE;
-}
-
-livekit_err_t livekit_room_data_stream_topic_unregister(livekit_room_handle_t handle, const char* topic)
-{
-    if (handle == NULL || topic == NULL) {
-        return LIVEKIT_ERR_INVALID_ARG;
-    }
-    livekit_room_t *room = (livekit_room_t *)handle;
-
-    data_stream_reader_err_t err = data_stream_reader_unregister(room->data_stream_reader, topic);
-    if (err != DATA_STREAM_READER_ERR_NONE) {
-        ESP_LOGE(TAG, "Failed to unregister data stream handler for topic '%s'", topic);
-        return LIVEKIT_ERR_OTHER;
-    }
-    return LIVEKIT_ERR_NONE;
-}
-
-livekit_err_t livekit_room_data_stream_open(livekit_room_handle_t handle, const livekit_data_stream_options_t *options, livekit_data_stream_handle_t *stream)
-{
-    if (handle == NULL || options == NULL || stream == NULL) {
-        return LIVEKIT_ERR_INVALID_ARG;
-    }
-    livekit_room_t *room = (livekit_room_t *)handle;
-
-    data_stream_writer_err_t err = data_stream_writer_open(room->data_stream_writer, options, stream);
-    if (err != DATA_STREAM_WRITER_ERR_NONE) {
-        ESP_LOGE(TAG, "Failed to open data stream");
-        return err == DATA_STREAM_WRITER_ERR_FULL ? LIVEKIT_ERR_NO_MEM : LIVEKIT_ERR_OTHER;
-    }
-    return LIVEKIT_ERR_NONE;
-}
-
-livekit_err_t livekit_room_data_stream_write(livekit_room_handle_t handle, livekit_data_stream_handle_t stream, const uint8_t *data, size_t size)
-{
-    if (handle == NULL || stream == NULL) {
-        return LIVEKIT_ERR_INVALID_ARG;
-    }
-    livekit_room_t *room = (livekit_room_t *)handle;
-
-    data_stream_writer_err_t err = data_stream_writer_write(room->data_stream_writer, stream, data, size);
-    if (err != DATA_STREAM_WRITER_ERR_NONE) {
-        return LIVEKIT_ERR_OTHER;
-    }
-    return LIVEKIT_ERR_NONE;
-}
-
-livekit_err_t livekit_room_data_stream_close(livekit_room_handle_t handle, livekit_data_stream_handle_t stream)
-{
-    if (handle == NULL || stream == NULL) {
-        return LIVEKIT_ERR_INVALID_ARG;
-    }
-    livekit_room_t *room = (livekit_room_t *)handle;
-
-    data_stream_writer_err_t err = data_stream_writer_close(room->data_stream_writer, stream);
-    if (err != DATA_STREAM_WRITER_ERR_NONE) {
-        return LIVEKIT_ERR_OTHER;
-    }
     return LIVEKIT_ERR_NONE;
 }
 

@@ -9,6 +9,8 @@ class AudioService;
 namespace cubee::maintenance {
 // 启动自检在联网前执行，固件确认不依赖路由器和云端。
 void Start(AudioService& audio);
+// 仅填充借用的身份和 MQTT 端点，凭据由启动模块保管到重启。
+bool ConfigureSession(cubee_session_config_t& config);
 bool Ready();
 int64_t UtcMs();
 bool OnOta(void*, const cubee_message_t* message);

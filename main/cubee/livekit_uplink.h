@@ -20,8 +20,6 @@ public:
                const std::function<void()>& on_control_pending);
     // 建会后台收到事件后处理有界控制队列；只在本轮房间存活时调用。
     void Poll();
-    // 仅会话后台调用；绑定当前原输出，先停止本地播放，再可靠通知 Agent。
-    bool RequestInterrupt(bool touch);
     bool EndRequested() const;
     const std::string& EndRequestId() const;
     bool IsSpeaking();
@@ -33,7 +31,6 @@ public:
     void Stop();
 
 private:
-    bool PublishInterrupt();
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

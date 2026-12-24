@@ -95,7 +95,7 @@ DRIVER = r'''
 #define ADEC_CLOSED_BITS 1
 #define RETURN_ON_FAIL(ret) if(ret) return ret
 #define _SET_BITS(g,b) media_lib_event_group_set_bits(g,b)
-typedef void *adec_handle_t, *vdec_handle_t, *color_convert_table_t, *audio_resample_handle_t;
+typedef void *adec_handle_t, *audio_resample_handle_t;
 static int64_t offset_us;
 static atomic_int decoded;
 static int64_t esp_timer_get_time(void) {
@@ -294,7 +294,7 @@ class DownlinkNonblockingTest(unittest.TestCase):
         (path / 'media_lib_err.h').write_text('#pragma once\n#define ESP_MEDIA_ERR_INVALID_ARG -1\n')
         source = (ROOT / 'third_party/av_render/src/av_render.c').read_text()
         start = source.index('typedef enum {\n    AV_RENDER_MSG_NONE')
-        end = source.index('typedef enum {\n    AV_RENDER_DUMP_ADEC_DATA')
+        end = source.index('#define BREAK_ON_FAIL')
         code = DRIVER + source[start:end]
         code += function(source, 'get_cur_time')
         for name in ('audio_stat_inc', 'audio_stat_max', 'put_to_adec', 'read_for_adec'):

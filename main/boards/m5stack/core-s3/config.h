@@ -5,12 +5,8 @@
 
 #include <driver/gpio.h>
 
-// CoreS3 的 MIC3 接喇叭硬件回采，仅设备端 AEC 构建启用 MR 输入。
-#if CONFIG_USE_DEVICE_AEC
+// CoreS3 的 MIC3 接喇叭硬件回采，设备端 AEC 必须使用该参考通道。
 #define AUDIO_INPUT_REFERENCE true
-#else
-#define AUDIO_INPUT_REFERENCE    false
-#endif
 #define AUDIO_INPUT_SAMPLE_RATE  24000
 #define AUDIO_OUTPUT_SAMPLE_RATE 24000
 

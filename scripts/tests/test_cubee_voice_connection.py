@@ -20,13 +20,21 @@ class CubeeVoiceConnectionTest(unittest.TestCase):
         driver = path / "driver.cc"
         driver.write_text(r"""
 #include "voice_connection.h"
+#include "internal.hpp"
+#include <cstring>
 #include <iostream>
 #include <iterator>
 int main(int argc,char** argv) {
     std::string input((std::istreambuf_iterator<char>(std::cin)), {});
     cubee::VoiceConnection result;
     result.session_id = "unchanged";
-    auto status = cubee::ParseVoiceConnection(input, "TEST-001", "req-001", 1792767600, result);
+    cubee::Message message;
+    message.size = input.size();
+    message.bytes.reset(new char[message.size + 1]);
+    std::memcpy(message.bytes.get(), input.c_str(), message.size + 1);
+    auto status = cubee::ResponseResult::kInvalid;
+    if (message.size <= CUBEE_MESSAGE_BYTES && cubee::parse(message, false) == CUBEE_OK)
+        status = cubee::ParseVoiceConnection(message.view, "TEST-001", "req-001", 1792767600, result);
     if(argc>1 && std::string(argv[1])=="--interaction") {
         std::cout << static_cast<int>(status) << "|" << result.full_duplex << "|" << result.speech_interrupt
                   << "|" << result.touch_interrupt;
@@ -38,8 +46,10 @@ int main(int argc,char** argv) {
 """)
         subprocess.run(["gcc", "-std=c11", "-c", str(cjson / "cJSON.c"), "-I", str(cjson),
                         "-o", str(path / "cjson.o")], check=True, capture_output=True, text=True)
+        sdk = ROOT / "third_party/cubee-sdk/components/cubee_device"
         cls.program = path / "parse"
         subprocess.run(["g++", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+                        "-I", str(sdk / "include"), "-I", str(sdk / "src/core"), str(sdk / "src/core/protocol.cpp"),
                         "-I", str(ROOT / "main/cubee"), "-I", str(cjson), str(driver),
                         str(ROOT / "main/cubee/voice_connection.cc"), str(path / "cjson.o"),
                         "-o", str(cls.program)], check=True, capture_output=True, text=True)
@@ -50,7 +60,7 @@ int main(int argc,char** argv) {
 
     def setUp(self):
         self.response = {
-            "schemaVersion": 1, "reqId": "req-001", "type": "startVoiceSession",
+            "schemaVersion": 1, "ts": 1792767600, "reqId": "req-001", "type": "startVoiceSession",
             "ok": True, "code": "DONE",
             "payload": {"sessionId": "vs_test", "room": "default/TEST-001/vs_test",
                 "livekitUrl": "wss://livekit.example.invalid", "token": "test-token",

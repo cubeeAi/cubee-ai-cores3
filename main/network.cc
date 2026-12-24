@@ -10,6 +10,7 @@
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
+#include <cubee_low_latency.h>
 #include <nvs.h>
 #include <atomic>
 #include <cstdio>
@@ -171,6 +172,7 @@ void MaintainNetwork(void*) {
                 ESP_ERROR_CHECK(esp_wifi_init(&init));
                 ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
                 ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+                ESP_ERROR_CHECK_WITHOUT_ABORT(cubee_low_latency_apply_sta());
                 wifi_config_t station{};
                 if (!LoadNetwork(station))
                     abort();
@@ -226,6 +228,8 @@ void ConnectNetwork(Board& board) {
     ESP_ERROR_CHECK(
         esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, NetworkEvent, nullptr));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    // 只调整常供电 STA 的省电策略，驱动不支持时仍允许配网和连接。
+    ESP_ERROR_CHECK_WITHOUT_ABORT(cubee_low_latency_apply_sta());
     wifi_config_t station{};
     const bool known = LoadNetwork(station);
     if (known)

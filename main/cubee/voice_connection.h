@@ -1,4 +1,5 @@
 #pragma once
+#include <cubee_device.h>
 #include <cstdint>
 #include <string>
 
@@ -15,8 +16,8 @@ struct VoiceConnection {
 
 enum class ResponseResult { kUnrelated, kRejected, kInvalid, kValid };
 
-// 校验完整响应、请求关联、设备身份、USER_CONFIRMED 与有效期；仅成功时替换上下文。
-ResponseResult ParseVoiceConnection(const std::string& json, const std::string& device_id,
+// SDK 已完成信封校验。回调内只提取本次语音房间需要的字段，不保留 SDK 的指针。
+ResponseResult ParseVoiceConnection(const cubee_message_t& message, const std::string& device_id,
                                     const std::string& request_id, int64_t now,
                                     VoiceConnection& result);
 }  // namespace cubee

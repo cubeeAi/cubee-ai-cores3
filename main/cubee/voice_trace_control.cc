@@ -18,6 +18,10 @@ namespace {
 constexpr char kTag[] = "CubeeVoiceTrace";
 constexpr char kKey[] = "voice_trace";
 constexpr int64_t kRetryUs = 1000000;
+// 高位区分属性，低八位保存校验后的值；重投时不把发送时间纳入比较。
+constexpr uint64_t kLogging = 0x100, kVolume = 0x200, kTrace = 0x300, kJoined = 0x400;
+constexpr uint64_t kValueMask = 0xff, kLoggingEnabled = 0x80;
+static_assert(maintenance::kCategories < kLoggingEnabled);
 
 }  // namespace
 
@@ -73,17 +77,17 @@ uint64_t VoiceTraceControl::Intent(const cubee_message_t* m) {
         cubee_log_config_t config{};
         if (!cubee_log_parse(m->root, maintenance::kCategories, &config))
             return 0;
-        return 0x100 | (config.enabled ? 0x10 : 0) | config.categories;
+        return kLogging | (config.enabled ? kLoggingEnabled : 0) | config.categories;
     }
     if (!strcmp(id, "speakerVolume"))
         return cJSON_IsNumber(value) && value->valuedouble == value->valueint &&
                        value->valueint >= 0 && value->valueint <= 100
-                   ? 0x200 + value->valueint
+                   ? kVolume + value->valueint
                    : 0;
     if (!strcmp(id, "voiceTraceEnabled"))
-        return cJSON_IsBool(value) ? 0x300 + cJSON_IsTrue(value) : 0;
+        return cJSON_IsBool(value) ? kTrace + cJSON_IsTrue(value) : 0;
     if (!strcmp(id, "voiceRoomJoined"))
-        return cJSON_IsBool(value) ? 0x400 + cJSON_IsTrue(value) : 0;
+        return cJSON_IsBool(value) ? kJoined + cJSON_IsTrue(value) : 0;
     return UINT64_MAX;
 }
 
@@ -91,7 +95,7 @@ cubee_result_t VoiceTraceControl::Validate(void*, const cubee_message_t* m) {
     maintenance::Activity guard;
     if (!guard)
         return CUBEE_BUSY;
-    const uint64_t key = Intent(m);
+    const uint64_t key = m->intent;
     if (key == UINT64_MAX)
         return CUBEE_UNSUPPORTED_TYPE;
     return key ? CUBEE_DONE : CUBEE_BAD_PAYLOAD;
@@ -106,23 +110,30 @@ cubee_status_t VoiceTraceControl::Register(cubee_device_t* device, VoiceRoomCont
 // 只有先前已通过 SDK 接单的消息才会到达这里。异步写入在实际完成时交回句柄。
 cubee_result_t VoiceTraceControl::Execute(void* ctx, uint64_t handle, const cubee_message_t* m) {
     auto& self = *static_cast<VoiceTraceControl*>(ctx);
-    const auto* id =
-        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m->payload, "identifier"));
-    const auto* value = cJSON_GetObjectItemCaseSensitive(m->payload, "value");
-    if (!strcmp(id, "voiceRoomJoined"))
-        return self.room_->Request(handle, cJSON_IsTrue(value));
-    if (!strcmp(id, "voiceTraceEnabled"))
-        return self.Apply(m->req_id, cJSON_IsTrue(value));
-    if (!strcmp(id, "diagnosticLogging")) {
-        cubee_log_config_t cfg{};
-        if (!cubee_log_parse(m->root, maintenance::kCategories, &cfg))
-            return CUBEE_BAD_PAYLOAD;
-        return maintenance::QueueDiagnostics(handle, m->req_id, cfg);
+    const unsigned value = m->intent & kValueMask;
+    switch (m->intent & ~kValueMask) {
+        case kJoined:
+            return self.room_->Request(handle, value != 0);
+        case kTrace:
+            return self.Apply(m->req_id, value != 0);
+        case kLogging: {
+            // cubee_log_parse 已验证时间戳。保留原始下发时间，用于离线重放判断。
+            const auto issued =
+                cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(m->root, "ts"));
+            const cubee_log_config_t cfg{(value & kLoggingEnabled) != 0,
+                                         value & maintenance::kCategories,
+                                         static_cast<int64_t>(issued)};
+            return maintenance::QueueDiagnostics(handle, m->req_id, cfg);
+        }
+        case kVolume:
+            if (!self.apply_volume_ || !self.read_volume_)
+                return CUBEE_UNSUPPORTED_TYPE;
+            self.volume_handle_ = handle;
+            self.target_volume_ = static_cast<int>(value);
+            break;
+        default:
+            return CUBEE_UNSUPPORTED_TYPE;
     }
-    if (!self.apply_volume_ || !self.read_volume_)
-        return CUBEE_UNSUPPORTED_TYPE;
-    self.volume_handle_ = handle;
-    self.target_volume_ = value->valueint;
     self.CheckVolume();
     return CUBEE_DEFERRED;
 }

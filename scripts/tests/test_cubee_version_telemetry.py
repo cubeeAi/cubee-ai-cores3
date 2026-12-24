@@ -27,40 +27,46 @@ enum cubee_status_t {CUBEE_OK,CUBEE_SEND_FAILED};''',
             'esp_log.h': '''#define ESP_LOGI(tag,...) ((void)(tag))
 #define ESP_LOGW(tag,...) ((void)(tag))''',
             'esp_timer.h': '#include <cstdint>\nint64_t esp_timer_get_time();',
-            'esp_random.h': '#include <cstddef>\nvoid esp_fill_random(void*,size_t);',
-            'esp_app_desc.h': '''#include <cstdint>
-struct esp_app_desc_t { char version[32]; uint8_t app_elf_sha256[32]; };
-const esp_app_desc_t* esp_app_get_description();''',
-            'esp_partition.h': '''#include <cstdint>
-#include <cstddef>
-constexpr int ESP_OK=0;
-struct esp_partition_t { uint32_t address=131072,size=16384; char label[17]="ota_0"; };
-int esp_partition_read(const esp_partition_t*,size_t,void*,size_t);''',
-            'esp_ota_ops.h': '''#include "esp_partition.h"
-const esp_partition_t* esp_ota_get_running_partition();''',
-            'esp_image_format.h': '''#include <cstdint>
-struct esp_partition_pos_t { uint32_t offset,size; };
-struct esp_image_metadata_t { uint32_t image_len=0; };
-int esp_image_get_metadata(const esp_partition_pos_t*,esp_image_metadata_t*);''',
-            'esp_secure_boot.h': 'bool esp_secure_boot_enabled();',
-            'esp_system.h': '''enum esp_reset_reason_t {ESP_RST_UNKNOWN,ESP_RST_POWERON,ESP_RST_EXT,
-ESP_RST_SW,ESP_RST_PANIC,ESP_RST_INT_WDT,ESP_RST_TASK_WDT,ESP_RST_WDT,ESP_RST_DEEPSLEEP,
-ESP_RST_BROWNOUT,ESP_RST_SDIO,ESP_RST_USB,ESP_RST_JTAG,ESP_RST_EFUSE,ESP_RST_PWR_GLITCH,
-ESP_RST_CPU_LOCKUP};
-esp_reset_reason_t esp_reset_reason();''',
-            'psa/crypto.h': '''#include <vector>
-#include <cstddef>
-#include <cstdint>
-constexpr int PSA_SUCCESS=0, PSA_ALG_SHA_256=256;
-using psa_status_t=int;
-struct psa_hash_operation_t { std::vector<uint8_t> data; };
-#define PSA_HASH_OPERATION_INIT {}
-int psa_crypto_init();
+            'mbedtls/build_info.h': '#define MBEDTLS_VERSION_MAJOR 4',
+        }
+        sdk = ROOT / 'third_party/cubee-sdk/components/cubee_version'
+        for name in ('esp_random', 'esp_app_desc', 'esp_partition', 'esp_ota_ops', 'esp_image_format',
+                     'esp_secure_boot', 'esp_system', 'psa/crypto'):
+            headers[name + '.h'] = '#include "host.h"'
+        headers['host.h'] = r"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+enum {ESP_OK=0, ESP_IMAGE_VERIFY=1, PSA_SUCCESS=0, PSA_ALG_SHA_256=256};
+typedef struct {char version[32], date[16], time[16]; uint8_t app_elf_sha256[32];} esp_app_desc_t;
+typedef struct {uint32_t address,size; char label[17];} esp_partition_t;
+typedef struct {uint32_t offset,size;} esp_partition_pos_t;
+typedef struct {uint32_t image_len;} esp_image_metadata_t;
+typedef enum {ESP_RST_UNKNOWN,ESP_RST_POWERON,ESP_RST_EXT,ESP_RST_SW,ESP_RST_PANIC,
+ESP_RST_INT_WDT,ESP_RST_TASK_WDT,ESP_RST_WDT,ESP_RST_DEEPSLEEP,ESP_RST_BROWNOUT,ESP_RST_SDIO,
+ESP_RST_USB,ESP_RST_JTAG,ESP_RST_EFUSE,ESP_RST_PWR_GLITCH,ESP_RST_CPU_LOCKUP} esp_reset_reason_t;
+void esp_fill_random(void*,size_t);
+const esp_app_desc_t* esp_app_get_description(void);
+const esp_partition_t* esp_ota_get_running_partition(void);
+int esp_ota_get_partition_description(const esp_partition_t*, esp_app_desc_t*);
+int esp_image_verify(int,const esp_partition_pos_t*,esp_image_metadata_t*);
+int esp_partition_read(const esp_partition_t*,size_t,void*,size_t);
+bool esp_secure_boot_enabled(void);
+esp_reset_reason_t esp_reset_reason(void);
+typedef struct {size_t len; uint8_t data[10003];} psa_hash_operation_t;
+#define PSA_HASH_OPERATION_INIT {0}
+int psa_crypto_init(void);
 int psa_hash_setup(psa_hash_operation_t*,int);
 int psa_hash_update(psa_hash_operation_t*,const uint8_t*,size_t);
 int psa_hash_finish(psa_hash_operation_t*,uint8_t*,size_t,size_t*);
-int psa_hash_abort(psa_hash_operation_t*);''',
-        }
+int psa_hash_abort(psa_hash_operation_t*);
+#ifdef __cplusplus
+}
+#endif
+"""
         for name, content in headers.items():
             target = path / name
             target.parent.mkdir(exist_ok=True)
@@ -104,10 +110,15 @@ const esp_app_desc_t* esp_app_get_description() {
     return &desc;
 }
 const esp_partition_t* esp_ota_get_running_partition() {
-    static const esp_partition_t partition;
+    static const esp_partition_t partition{131072,16384,"ota_0"};
     return fault=="partition" ? nullptr : &partition;
 }
-int esp_image_get_metadata(const esp_partition_pos_t* pos,esp_image_metadata_t* metadata) {
+int esp_ota_get_partition_description(const esp_partition_t*, esp_app_desc_t* app) {
+    *app=*esp_app_get_description();
+    return ESP_OK;
+}
+int esp_image_verify(int mode,const esp_partition_pos_t* pos,esp_image_metadata_t* metadata) {
+    assert(mode==ESP_IMAGE_VERIFY);
     ++metadata_reads;
     assert(pos->offset==131072 && pos->size==16384);
     metadata->image_len=fault=="oversize" ? 16385 : fault=="empty" ? 0 : 10003;
@@ -131,17 +142,19 @@ int psa_hash_setup(psa_hash_operation_t*,int algorithm) {
 }
 int psa_hash_update(psa_hash_operation_t* operation,const uint8_t* data,size_t size) {
     hash_bytes+=size;
-    operation->data.insert(operation->data.end(),data,data+size);
+    assert(operation->len+size<=sizeof(operation->data));
+    memcpy(operation->data+operation->len,data,size);
+    operation->len+=size;
     return fault=="update" ? 2 : PSA_SUCCESS;
 }
 int psa_hash_finish(psa_hash_operation_t* operation,uint8_t* digest,size_t size,size_t* length) {
     assert(size==32);
     if(fault=="finish") return 2;
-    SHA256(operation->data.data(),operation->data.size(),digest);
+    SHA256(operation->data,operation->len,digest);
     *length=32;
     return PSA_SUCCESS;
 }
-int psa_hash_abort(psa_hash_operation_t* operation) { operation->data.clear(); return 0; }
+int psa_hash_abort(psa_hash_operation_t* operation) { operation->len=0; return 0; }
 cubee_status_t cubee::Send(uint64_t epoch, cubee_channel_t channel, const char* data,
                            int qos, uint64_t ticket) {
     assert(epoch==1 && channel==CUBEE_CHANNEL_TELEMETRY && !ticket);
@@ -176,10 +189,15 @@ int main() {
 ''')
         subprocess.run(['gcc', '-std=c11', '-c', str(cjson / 'cJSON.c'), '-I', str(cjson),
                         '-o', str(path / 'cjson.o')], check=True, capture_output=True, text=True)
+        # 使用 SDK 实际版本组件，硬件模拟只替代分区、时钟和 PSA 驱动。
+        subprocess.run(['gcc', '-std=gnu11', '-I', str(path), '-I', str(cjson),
+                        '-I', str(sdk / 'include'), '-c', str(sdk / 'src/version.c'),
+                        '-o', str(path / 'version.o')], check=True)
         cls.program = path / 'version'
         build = subprocess.run(['g++', '-std=c++23', '-Wall', '-Wextra', '-Werror',
                                 '-DCONFIG_IDF_TARGET_ESP32S3=1', '-I', str(path),
                                 '-I', str(ROOT / 'main/cubee'), '-I', str(cjson),
+                                '-I', str(sdk / 'include'), str(path / 'version.o'),
                                 str(driver), str(ROOT / 'main/cubee/version_telemetry.cc'),
                                 str(path / 'cjson.o'), '-lcrypto', '-o', str(cls.program)],
                                capture_output=True, text=True)

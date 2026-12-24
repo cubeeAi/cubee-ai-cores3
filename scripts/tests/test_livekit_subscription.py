@@ -84,3 +84,55 @@ int main(int argc, char **argv) {
 
     def test_enabled_receiver_retains_invalid_track_rejection(self):
         self.assertEqual(self.run_case(2, 0), ["-1", "-1", "0", ""])
+
+    def test_control_packet_dispatch(self):
+        """接收端只转交带有效载荷的 UserPacket，保留发送人、主题和原始字节。"""
+        source = (ROOT / "third_party/livekit/core/livekit.c").read_text()
+        handlers = []
+        for name in ("on_user_packet", "on_eng_data_packet"):
+            start = source.index(f"static void {name}(")
+            handlers.append(source[start:source.index("\n}\n", start) + 3])
+        driver = Path(self.temp.name) / "packets.c"
+        driver.write_text(r"""
+#include <assert.h>
+#include <string.h>
+enum { LIVEKIT_PB_DATA_PACKET_USER_TAG = 2 };
+typedef struct { unsigned char *bytes; size_t size; } payload_t;
+typedef struct { char *topic; payload_t *payload; } livekit_pb_user_packet_t;
+typedef struct {
+    int which_value;
+    char *participant_identity;
+    union { livekit_pb_user_packet_t user; } value;
+} livekit_pb_data_packet_t;
+typedef struct { char *topic; payload_t payload; char *sender_identity; } livekit_data_received_t;
+typedef struct {
+    struct { void (*on_data_received)(livekit_data_received_t *, void *); void *ctx; } options;
+} livekit_room_t;
+""" + "".join(handlers) + r"""
+static void receive(livekit_data_received_t *data, void *ctx) {
+    assert(!strcmp(data->topic, "control") && !strcmp(data->sender_identity, "agent"));
+    assert(data->payload.size == 3 && !memcmp(data->payload.bytes, "a\0b", 3));
+    ++*(int *)ctx;
+}
+int main(void) {
+    int received = 0;
+    livekit_room_t room = { .options = { receive, &received } };
+    payload_t bytes = { (unsigned char *)"a\0b", 3 };
+    livekit_pb_data_packet_t packet = {
+        .participant_identity = "agent", .value.user = { "control", &bytes }
+    };
+    on_eng_data_packet(&packet, &room);
+    assert(received == 0);
+    packet.which_value = LIVEKIT_PB_DATA_PACKET_USER_TAG;
+    packet.value.user.payload = NULL;
+    on_eng_data_packet(&packet, &room);
+    assert(received == 0);
+    packet.value.user.payload = &bytes;
+    on_eng_data_packet(&packet, &room);
+    assert(received == 1);
+}
+""")
+        program = driver.with_suffix("")
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", str(driver), "-o", str(program)],
+                       check=True)
+        subprocess.run([str(program)], check=True)

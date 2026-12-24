@@ -17,8 +17,8 @@
 
 | 组件 | 许可 | 主要适配 |
 | --- | --- | --- |
-| [LiveKit ESP32 SDK 0.3.11](https://github.com/livekit/client-sdk-esp32/tree/fbf09edf27a504d82119f730a35bf00fa287f7c1) | [Apache-2.0](third_party/livekit/LICENSE.txt) | ESP-IDF 6、音频发布订阅、任务调度、心跳、关闭顺序和日志脱敏 |
-| [av_render 1.0.0](https://github.com/espressif/esp-webrtc-solution/tree/dee0bbec0bc27de0816fda55c94f086cd8e7fb77) | [Espressif Modified MIT](third_party/av_render/LICENSE) | 解码格式、非阻塞下行、过期帧处理、清空与关闭确认 |
+| [LiveKit ESP32 SDK 0.3.11](https://github.com/livekit/client-sdk-esp32/tree/fbf09edf27a504d82119f730a35bf00fa287f7c1) | [Apache-2.0](third_party/livekit/LICENSE.txt) | 适配 ESP-IDF 6，保留音频发布订阅、普通数据包、任务调度、心跳、关闭顺序和日志脱敏。移除视频、RPC、流式文件传输和 khash 依赖，保留线上的 protobuf 消息定义 |
+| [av_render 1.0.0](https://github.com/espressif/esp-webrtc-solution/tree/dee0bbec0bc27de0816fda55c94f086cd8e7fb77) | [Espressif Modified MIT](third_party/av_render/LICENSE) | 保留音频解码、非阻塞下行、过期帧处理、清空与关闭确认。移除视频处理及未使用的 LCD、I²S 默认渲染器 |
 | [media_lib_utils 0.9.0](https://github.com/espressif/esp-webrtc-solution/tree/main/components/media_lib_utils) | [Espressif Modified MIT](third_party/media_lib_utils/LICENSE) | 数据队列和消息队列的非阻塞写入，详见 [补丁说明](third_party/media_lib_utils/CUBEE_PATCHES.md) |
 
 两项 Espressif Modified MIT 许可限定用于乐鑫产品。WakeNet 模型由构建时下载的 `espressif/esp-sr` 提供，模型和预编译库沿用相应组件的许可，仓库不收录模型二进制。

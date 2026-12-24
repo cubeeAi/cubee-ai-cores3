@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
-#include <memory>
 #include <string_view>
 
 namespace cubee {
@@ -26,20 +25,9 @@ bool ReadString(const cJSON* object, const char* key, size_t max, std::string& v
     return true;
 }
 
-// 拒绝重复字段及过大的对象，避免多解析器选取不同身份字段。
-bool UniqueObject(const cJSON* object) {
-    if (!cJSON_IsObject(object))
-        return false;
-    size_t count = 0;
-    for (const cJSON* item = object->child; item; item = item->next) {
-        if (++count > 32 || !item->string)
-            return false;
-        for (const cJSON* prior = object->child; prior != item; prior = prior->next) {
-            if (std::strcmp(prior->string, item->string) == 0)
-                return false;
-        }
-    }
-    return true;
+// SDK 已递归拒绝重复键。语音业务额外限制每层对象的字段数量。
+bool BoundedObject(const cJSON* object) {
+    return cJSON_IsObject(object) && cJSON_GetArraySize(object) <= 32;
 }
 
 // 解析 Java Instant 的 UTC 日期，允许 1 至 9 位小数，比较时向下取整到秒。
@@ -79,32 +67,23 @@ int64_t ParseInstant(std::string_view value) {
 }
 }  // namespace
 
-ResponseResult ParseVoiceConnection(const std::string& json, const std::string& device_id,
+ResponseResult ParseVoiceConnection(const cubee_message_t& message, const std::string& device_id,
                                     const std::string& request_id, int64_t now,
                                     VoiceConnection& result) {
-    if (json.empty() || json.size() > 8192 || json.find('\0') != std::string::npos ||
-        json.find("\\u0000") != std::string::npos)
-        return ResponseResult::kInvalid;
-    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
-        cJSON_ParseWithOpts(json.c_str(), nullptr, true), cJSON_Delete);
-    if (!UniqueObject(root.get()))
-        return ResponseResult::kInvalid;
-    std::string req, type;
-    if (!ReadString(root.get(), "reqId", 128, req) || !ReadString(root.get(), "type", 64, type) ||
-        req != request_id || type != "startVoiceSession")
+    if (request_id != message.req_id || std::strcmp(message.type, "startVoiceSession"))
         return ResponseResult::kUnrelated;
-    const auto* schema = cJSON_GetObjectItemCaseSensitive(root.get(), "schemaVersion");
-    const auto* ok = cJSON_GetObjectItemCaseSensitive(root.get(), "ok");
-    if (!cJSON_IsNumber(schema) || schema->valuedouble != 1 || !cJSON_IsBool(ok))
+    const auto* root = message.root;
+    const auto* ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
+    if (!BoundedObject(root) || !cJSON_IsBool(ok))
         return ResponseResult::kInvalid;
     if (!cJSON_IsTrue(ok))
         return ResponseResult::kRejected;
     std::string code;
-    if (!ReadString(root.get(), "code", 64, code) || code != "DONE")
+    if (!ReadString(root, "code", 64, code) || code != "DONE")
         return ResponseResult::kInvalid;
-    const auto* payload = cJSON_GetObjectItemCaseSensitive(root.get(), "payload");
+    const auto* payload = message.payload;
     const auto* capabilities = cJSON_GetObjectItemCaseSensitive(payload, "webrtc");
-    if (!UniqueObject(payload) || !UniqueObject(capabilities))
+    if (!BoundedObject(payload) || !BoundedObject(capabilities))
         return ResponseResult::kInvalid;
     VoiceConnection candidate;
     std::string scope;
@@ -138,7 +117,7 @@ ResponseResult ParseVoiceConnection(const std::string& json, const std::string& 
             return ResponseResult::kInvalid;
     }
     const auto* interaction = cJSON_GetObjectItemCaseSensitive(payload, "interaction");
-    if (!UniqueObject(interaction) ||
+    if (!BoundedObject(interaction) ||
         !ReadString(payload, "capabilityRevision", 19, candidate.capability_revision))
         return ResponseResult::kInvalid;
     uint64_t capability_version = 0;

@@ -21,8 +21,6 @@
 #include "av_render.h"
 
 #include "livekit_types.h"
-#include "livekit_rpc.h"
-#include "livekit_data_stream.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,12 +37,6 @@ typedef enum {
     LIVEKIT_ERR_SYSTEM_INIT   = -6   ///< System not initialized
 } livekit_err_t;
 
-/// Video codec to use within a room.
-typedef enum {
-    LIVEKIT_VIDEO_CODEC_NONE = 0, ///< No video codec set
-    LIVEKIT_VIDEO_CODEC_H264 = 1  ///< H.264 (AVC)
-} livekit_video_codec_t;
-
 /// Audio codec to use within a room.
 typedef enum {
     LIVEKIT_AUDIO_CODEC_NONE  = 0, ///< No audio codec set
@@ -57,17 +49,7 @@ typedef enum {
 typedef enum {
     LIVEKIT_MEDIA_TYPE_NONE = 0,         ///< No media
     LIVEKIT_MEDIA_TYPE_AUDIO = (1 << 0), ///< Audio only
-    LIVEKIT_MEDIA_TYPE_VIDEO = (1 << 1), ///< Video only
-    LIVEKIT_MEDIA_TYPE_BOTH  = LIVEKIT_MEDIA_TYPE_AUDIO | LIVEKIT_MEDIA_TYPE_VIDEO, ///< Audio and video
 } livekit_media_kind_t;
-
-/// Options for the video encoder.
-typedef struct {
-    livekit_video_codec_t codec;  ///< Codec to use for encoding
-    int width;                    ///< Output frame width in pixels
-    int height;                   ///< Output frame height in pixels
-    int fps;                      ///< Output frame per second
-} livekit_video_encode_options_t;
 
 /// Options for the audio encoder.
 typedef struct {
@@ -80,10 +62,6 @@ typedef struct {
 typedef struct {
     /// Kind of media that can be published.
     livekit_media_kind_t kind;
-
-    /// Video encoder options.
-    /// @note Only required if the room publishes video.
-    livekit_video_encode_options_t video_encode;
 
     /// Audio encoder options.
     /// @note Only required if the room publishes audio.
@@ -206,10 +184,6 @@ typedef struct {
     /// Handler for when the room's connection state changes.
     /// @see Connection
     void (*on_state_changed)(livekit_connection_state_t state, void* ctx);
-
-    /// Handler for when an RPC method invoked with @ref livekit_room_rpc_invoke returns a result.
-    /// @see RPC
-    void (*on_rpc_result)(const livekit_rpc_result_t* result, void* ctx);
 
     /// Handler for data packets received from remote participants.
     /// @see DataPackets
@@ -421,151 +395,6 @@ typedef struct {
 /// @endcode
 ///
 livekit_err_t livekit_room_publish_data(livekit_room_handle_t handle, livekit_data_publish_options_t *options);
-
-/// @}
-
-/// @defgroup RPC Remote Method Calls (RPC)
-///
-/// Use RPC to execute custom methods on other participants in the room and
-/// await a response.
-///
-/// For more information about this feature, see the
-/// [LiveKit documentation](https://docs.livekit.io/home/client/data/rpc/).
-/// @{
-
-/// Registers a handler for an RPC method.
-///
-/// Once registered, the method can be invoked by remote participants in the room.
-///
-/// @param handle[in] Room handle.
-/// @param method[in] Name of the method to register.
-/// @param handler[in] Handler function to call when the method is invoked by a remote participant.
-/// @exception If a handler for the method is already registered, an error is returned.
-/// @return @ref LIVEKIT_ERR_NONE if successful, otherwise an error code.
-///
-livekit_err_t livekit_room_rpc_register(livekit_room_handle_t handle, const char* method, livekit_rpc_handler_t handler);
-
-/// Unregisters a handler for an RPC method.
-///
-/// @param handle[in] Room handle.
-/// @param method[in] Name of the method to unregister.
-/// @return @ref LIVEKIT_ERR_NONE if successful, otherwise an error code.
-///
-livekit_err_t livekit_room_rpc_unregister(livekit_room_handle_t handle, const char* method);
-
-/// @}
-
-/// @defgroup DataStreams Data Streams
-///
-/// Send and receive structured data streams with other participants.
-///
-/// A data stream delivers content as a sequence of events: open, recv/write
-/// (one or more), and close. Data is automatically chunked into
-/// @ref LIVEKIT_DATA_STREAM_CHUNK_SIZE byte pieces.
-///
-/// The maximum number of concurrent streams is controlled by
-/// `CONFIG_LK_MAX_DATA_STREAM_READERS` and `CONFIG_LK_MAX_DATA_STREAM_WRITERS`
-/// in Kconfig (default 4 each).
-///
-/// ### Receiving
-///
-/// Register a handler for a topic using @ref livekit_room_data_stream_topic_register.
-/// The handler's @ref livekit_data_stream_handler_t::on_recv callback is
-/// invoked for each received chunk.
-///
-/// @code
-/// static void on_text_chunk(const livekit_data_stream_chunk_t* chunk, void* ctx)
-/// {
-///     ESP_LOGI(TAG, "%.*s", (int)chunk->content_size, (const char*)chunk->content);
-/// }
-///
-/// livekit_data_stream_handler_t handler = { .on_recv = on_text_chunk };
-/// livekit_room_data_stream_topic_register(room_handle, "lk.chat", &handler);
-/// @endcode
-///
-/// ### Sending a Text Stream
-///
-/// @code
-/// livekit_data_stream_options_t opts = { .topic = "lk.chat", .is_text = true };
-/// livekit_data_stream_handle_t stream;
-/// livekit_room_data_stream_open(room_handle, &opts, &stream);
-/// livekit_room_data_stream_write(room_handle, stream, (const uint8_t*)"hello ", 6);
-/// livekit_room_data_stream_write(room_handle, stream, (const uint8_t*)"world", 5);
-/// livekit_room_data_stream_close(room_handle, stream);
-/// @endcode
-///
-/// ### Sending a Byte Stream
-///
-/// @code
-/// uint8_t image_data[4096];
-/// size_t image_size = read_image(image_data, sizeof(image_data));
-///
-/// livekit_data_stream_options_t opts = {
-///     .topic = "image",
-///     .is_text = false,
-///     .total_length = image_size,
-///     .has_total_length = true,
-/// };
-/// livekit_data_stream_handle_t stream;
-/// livekit_room_data_stream_open(room_handle, &opts, &stream);
-/// livekit_room_data_stream_write(room_handle, stream, image_data, image_size);
-/// livekit_room_data_stream_close(room_handle, stream);
-/// @endcode
-///
-/// @{
-
-/// Registers a handler for incoming data streams on a given topic.
-///
-/// @param handle[in] Room handle.
-/// @param topic[in] Topic to handle.
-/// @param handler[in] Handler callbacks. The `on_recv` field is required;
-///                     `on_open` and `on_close` are optional and may be NULL.
-///                     The struct is copied internally.
-/// @return @ref LIVEKIT_ERR_NONE if successful, otherwise an error code.
-///
-livekit_err_t livekit_room_data_stream_topic_register(livekit_room_handle_t handle, const char* topic, const livekit_data_stream_handler_t* handler);
-
-/// Unregisters a handler for incoming data streams on a given topic.
-///
-/// @param handle[in] Room handle.
-/// @param topic[in] Topic to unregister.
-/// @return @ref LIVEKIT_ERR_NONE if successful, otherwise an error code.
-///
-livekit_err_t livekit_room_data_stream_topic_unregister(livekit_room_handle_t handle, const char* topic);
-
-/// Opens an outgoing data stream.
-///
-/// Sends the stream header and returns a stream handle for writing.
-///
-/// @param handle[in] Room handle.
-/// @param options[in] Stream options (topic, type, optional total length).
-/// @param stream[out] Stream handle for subsequent write/close calls.
-/// @return @ref LIVEKIT_ERR_NONE if successful, otherwise an error code.
-///
-livekit_err_t livekit_room_data_stream_open(livekit_room_handle_t handle, const livekit_data_stream_options_t *options, livekit_data_stream_handle_t *stream);
-
-/// Writes data to an open outgoing data stream.
-///
-/// Data is automatically chunked into @ref LIVEKIT_DATA_STREAM_CHUNK_SIZE
-/// byte pieces. Can be called multiple times.
-///
-/// @param handle[in] Room handle.
-/// @param stream[in] Stream handle from @ref livekit_room_data_stream_open.
-/// @param data[in] Data to write.
-/// @param size[in] Size of data in bytes.
-/// @return @ref LIVEKIT_ERR_NONE if successful, otherwise an error code.
-///
-livekit_err_t livekit_room_data_stream_write(livekit_room_handle_t handle, livekit_data_stream_handle_t stream, const uint8_t *data, size_t size);
-
-/// Closes an open outgoing data stream.
-///
-/// Sends the stream trailer and releases the stream slot.
-///
-/// @param handle[in] Room handle.
-/// @param stream[in] Stream handle from @ref livekit_room_data_stream_open.
-/// @return @ref LIVEKIT_ERR_NONE if successful, otherwise an error code.
-///
-livekit_err_t livekit_room_data_stream_close(livekit_room_handle_t handle, livekit_data_stream_handle_t stream);
 
 /// @}
 

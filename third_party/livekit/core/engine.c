@@ -230,16 +230,6 @@ static inline esp_capture_format_id_t capture_audio_codec_type(esp_peer_audio_co
     }
 }
 
-/// Converts `esp_peer_video_codec_t` to equivalent `esp_capture_format_id_t` value.
-static inline esp_capture_format_id_t capture_video_codec_type(esp_peer_video_codec_t peer_codec)
-{
-    switch (peer_codec) {
-        case ESP_PEER_VIDEO_CODEC_H264:  return ESP_CAPTURE_FMT_ID_H264;
-        case ESP_PEER_VIDEO_CODEC_MJPEG: return ESP_CAPTURE_FMT_ID_MJPEG;
-        default:                         return ESP_CAPTURE_FMT_ID_NONE;
-    }
-}
-
 /// Captures and sends a single audio frame over the peer connection.
 __attribute__((always_inline))
 static inline void _media_stream_send_audio(engine_t *eng)
@@ -258,33 +248,12 @@ static inline void _media_stream_send_audio(engine_t *eng)
     }
 }
 
-/// Captures and sends a single video frame over the peer connection.
-__attribute__((always_inline))
-static inline void _media_stream_send_video(engine_t *eng)
-{
-    esp_capture_stream_frame_t video_frame = {
-        .stream_type = ESP_CAPTURE_STREAM_TYPE_VIDEO,
-    };
-    if (esp_capture_sink_acquire_frame(eng->capturer_path, &video_frame, true) == ESP_CAPTURE_ERR_OK) {
-        esp_peer_video_frame_t video_send_frame = {
-            .pts = video_frame.pts,
-            .data = video_frame.data,
-            .size = video_frame.size,
-        };
-        peer_send_video(eng->pub_peer_handle, &video_send_frame);
-        esp_capture_sink_release_frame(eng->capturer_path, &video_frame);
-    }
-}
-
 static void media_stream_task(void *arg)
 {
     engine_t *eng = (engine_t *)arg;
     while (eng->is_media_streaming) {
         if (eng->options.media.audio_info.codec != ESP_PEER_AUDIO_CODEC_NONE) {
             _media_stream_send_audio(eng);
-        }
-        if (eng->options.media.video_info.codec != ESP_PEER_VIDEO_CODEC_NONE) {
-            _media_stream_send_video(eng);
         }
         media_lib_thread_sleep(CONFIG_LK_PUB_INTERVAL_MS);
     }
@@ -344,33 +313,6 @@ static engine_err_t send_add_audio_track(engine_t *eng)
     return ENGINE_ERR_NONE;
 }
 
-static engine_err_t send_add_video_track(engine_t *eng)
-{
-    livekit_pb_video_layer_t video_layer = {
-        .quality = LIVEKIT_PB_VIDEO_QUALITY_HIGH,
-        .width = (uint32_t)eng->options.media.video_info.width,
-        .height = (uint32_t)eng->options.media.video_info.height
-    };
-    livekit_pb_add_track_request_t req = {
-        .cid = "v0",
-        .name = CONFIG_LK_PUB_VIDEO_TRACK_NAME,
-        .type = LIVEKIT_PB_TRACK_TYPE_VIDEO,
-        .source = LIVEKIT_PB_TRACK_SOURCE_CAMERA,
-        .muted = false,
-        .width = video_layer.width,
-        .height = video_layer.height,
-        .layers_count = 1,
-        .layers = { video_layer },
-        .backup_codec_policy = LIVEKIT_PB_BACKUP_CODEC_POLICY_REGRESSION
-    };
-
-    if (signal_send_add_track(eng->signal_handle, &req) != SIGNAL_ERR_NONE) {
-        ESP_LOGE(TAG, "Failed to publish video track");
-        return ENGINE_ERR_SIGNALING;
-    }
-    return ENGINE_ERR_NONE;
-}
-
 /// Send add track requests based on the media options.
 ///
 /// Note: SFU expects add track request before publisher peer offer is sent.
@@ -379,10 +321,6 @@ static engine_err_t send_add_track_requests(engine_t *eng)
 {
     if (eng->options.media.audio_info.codec != ESP_PEER_AUDIO_CODEC_NONE &&
         send_add_audio_track(eng) != ENGINE_ERR_NONE) {
-        return ENGINE_ERR_SIGNALING;
-    }
-    if (eng->options.media.video_info.codec != ESP_PEER_VIDEO_CODEC_NONE &&
-        send_add_video_track(eng) != ENGINE_ERR_NONE) {
         return ENGINE_ERR_SIGNALING;
     }
     return ENGINE_ERR_NONE;
@@ -1122,12 +1060,6 @@ static engine_err_t enable_capture_sink(engine_t *eng)
             .sample_rate = eng->options.media.audio_info.sample_rate,
             .channel = eng->options.media.audio_info.channel,
             .bits_per_sample = 16,
-        },
-        .video_info = {
-            .format_id = ESP_CAPTURE_FMT_ID_H264,
-            .width = (uint16_t)eng->options.media.video_info.width,
-            .height = (uint16_t)eng->options.media.video_info.height,
-            .fps = (uint8_t)eng->options.media.video_info.fps,
         },
     };
 

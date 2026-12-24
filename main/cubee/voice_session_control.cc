@@ -59,40 +59,6 @@ void VoiceSessionControl::Stop() {
     ack_number_ = 0;
 }
 
-// 复用同一严格 JSON 边界，ACK 不参与输出事实或退出状态机。
-int VoiceSessionControl::InterruptAck(std::string_view sender, std::string_view body,
-                                      std::string_view expected_sender, std::string_view request,
-                                      std::string_view output, std::string* ack_code) const {
-    if (ack_code)
-        ack_code->clear();
-    if (request.empty() || sender != expected_sender || body.size() > 1024)
-        return 0;
-    const std::string input(body);
-    Json root(cJSON_ParseWithLengthOpts(input.c_str(), input.size() + 1, nullptr, true),
-              cJSON_Delete);
-    if (!cJSON_IsObject(root.get()) || !UniqueKeys(root.get()))
-        return 0;
-    const auto* version = cJSON_GetObjectItemCaseSensitive(root.get(), "schemaVersion");
-    const auto* payload = cJSON_GetObjectItemCaseSensitive(root.get(), "payload");
-    const auto* ok = cJSON_GetObjectItemCaseSensitive(payload, "ok");
-    if (!cJSON_IsNumber(version) || version->valuedouble != 1 || !cJSON_IsObject(payload) ||
-        !cJSON_IsBool(ok) || Text(root.get(), "topic") != kVoiceControlTopic ||
-        Text(root.get(), "type") != "ack" || Text(root.get(), "ackOf") != request ||
-        Text(root.get(), "sessionId") != session_id_ ||
-        Text(root.get(), "deviceId") != device_id_ || Text(root.get(), "source") != "agent" ||
-        Text(root.get(), "target") != "device" || Text(payload, "outputSegmentId") != output)
-        return 0;
-    if (ack_code) {
-        const auto code = Text(payload, "code");
-        // 不把自由文本或控制字符写入日志，只保留短错误枚举。
-        const bool safe =
-            !code.empty() && code.size() <= 40 &&
-            code.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") == code.npos;
-        *ack_code = safe ? std::string(code) : "UNKNOWN";
-    }
-    return cJSON_IsTrue(ok) && Text(payload, "code") == "ACCEPTED" ? 1 : -1;
-}
-
 // 先确认真实身份和可关联信封，再处理幂等、有效期及退出参数。
 VoiceControlResult VoiceSessionControl::Handle(std::string_view topic, std::string_view sender,
                                                std::string_view body, double now, int64_t mono_ms) {

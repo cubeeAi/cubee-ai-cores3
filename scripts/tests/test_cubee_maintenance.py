@@ -24,7 +24,7 @@ int esp_ota_get_state_partition(int,int*);
 int esp_ota_mark_app_invalid_rollback_and_reboot();''',
                 'psa/crypto.h': 'enum {PSA_SUCCESS}; int psa_crypto_init();',
                 'audio_service.h': 'class AudioService {public: bool SelfTest();};',
-                'cubee_identity.h': '''struct cubee_identity_t {char device_id[129];};
+                'cubee_identity.h': '''struct cubee_identity_t {char device_id[129],secret[257],mqtt_host[254]; uint16_t mqtt_port;};
 int cubee_identity_load(const char*,cubee_identity_t*);
 void cubee_identity_clear(cubee_identity_t*);''',
             }
@@ -33,8 +33,18 @@ void cubee_identity_clear(cubee_identity_t*);''',
                 (path/name).write_text(text)
             (path/'check.cc').write_text(r'''
 #include <cassert>
+#include <cstring>
 #include "maintenance.cc"
 #include "cubee_log.h"
+int loads=0;
+int cubee_identity_load(const char*,cubee_identity_t* id) {
+    ++loads;
+    if (loads==1) return -1;
+    strcpy(id->device_id,"test");
+    strcpy(id->secret,"fixture");
+    return ESP_OK;
+}
+void cubee_identity_clear(cubee_identity_t* id) { *id={}; }
 bool idle=true, pending=false, accept=true;
 uint64_t epoch=0x100000001ULL, ack=0;
 std::string submitted_wire, rejection;
@@ -64,6 +74,10 @@ cubee_status_t cubee::Send(uint64_t gen,cubee_channel_t kind,const char* json,in
 }
 int main() {
     using namespace cubee::maintenance;
+    cubee_session_config_t cfg{};
+    assert(!ConfigureSession(cfg) && !cfg.secret);
+    assert(ConfigureSession(cfg) && ConfigureSession(cfg) && loads==2);
+    assert(!strcmp(cfg.device_id,"test") && !strcmp(cfg.host,"mqtt.cubee.chat") && cfg.port==8883);
     ready=true;
     assert(!Publish(nullptr,epoch-1,CUBEE_OTA_EVENT,"{}",23) && !ack);
     assert(Publish(nullptr,epoch,CUBEE_OTA_EVENT,"{}",23) && ack==23);

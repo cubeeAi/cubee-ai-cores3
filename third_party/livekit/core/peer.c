@@ -177,24 +177,6 @@ static int on_audio_data(esp_peer_audio_frame_t *info, void *ctx)
     return 0;
 }
 
-static int on_video_info(esp_peer_video_stream_info_t *info, void *ctx)
-{
-    peer_t *peer = (peer_t *)ctx;
-    if (peer->options.on_video_info != NULL) {
-        peer->options.on_video_info(info, peer->options.ctx);
-    }
-    return 0;
-}
-
-static int on_video_data(esp_peer_video_frame_t *info, void *ctx)
-{
-    peer_t *peer = (peer_t *)ctx;
-    if (peer->options.on_video_frame != NULL) {
-        peer->options.on_video_frame(info, peer->options.ctx);
-    }
-    return 0;
-}
-
 static int on_channel_open(esp_peer_data_channel_info_t *ch, void *ctx)
 {
     peer_t *peer = (peer_t *)ctx;
@@ -259,11 +241,6 @@ peer_err_t peer_create(peer_handle_t *handle, peer_options_t *options)
         options->on_sdp == NULL) {
         return PEER_ERR_INVALID_ARG;
     }
-    if (options->media->video_info.codec == ESP_PEER_VIDEO_CODEC_MJPEG) {
-        // MJPEG over data channel is not supported yet
-        return PEER_ERR_INVALID_ARG;
-    }
-
     peer_t *peer = (peer_t *)calloc(1, sizeof(peer_t));
     if (peer == NULL) {
         return PEER_ERR_NO_MEM;
@@ -292,8 +269,6 @@ peer_err_t peer_create(peer_handle_t *handle, peer_options_t *options)
         }
     };
     esp_peer_media_dir_t audio_dir = get_media_direction(options->media->audio_dir, peer->options.role);
-    esp_peer_media_dir_t video_dir = get_media_direction(options->media->video_dir, peer->options.role);
-    ESP_LOGD(TAG(peer), "Audio dir: %d, Video dir: %d", audio_dir, video_dir);
 
     esp_peer_cfg_t peer_cfg = {
         .server_lists = options->server_list,
@@ -301,9 +276,8 @@ peer_err_t peer_create(peer_handle_t *handle, peer_options_t *options)
         .ice_trans_policy = options->force_relay ?
             ESP_PEER_ICE_TRANS_POLICY_RELAY : ESP_PEER_ICE_TRANS_POLICY_ALL,
         .audio_dir = audio_dir,
-        .video_dir = video_dir,
+        .video_dir = ESP_PEER_MEDIA_DIR_NONE,
         .audio_info = options->media->audio_info,
-        .video_info = options->media->video_info,
         .enable_data_channel = true,
         .manual_ch_create = true,
         .no_auto_reconnect = false,
@@ -311,9 +285,7 @@ peer_err_t peer_create(peer_handle_t *handle, peer_options_t *options)
         .extra_size = sizeof(default_peer_cfg),
         .on_state = on_state,
         .on_msg = on_msg,
-        .on_video_info = on_video_info,
         .on_audio_info = on_audio_info,
-        .on_video_data = on_video_data,
         .on_audio_data = on_audio_data,
         .on_channel_open = on_channel_open,
         .on_channel_close = on_channel_close,
@@ -491,17 +463,5 @@ peer_err_t peer_send_audio(peer_handle_t handle, esp_peer_audio_frame_t* frame)
     assert(peer->options.role == PEER_ROLE_PUBLISHER);
 
     esp_peer_send_audio(peer->connection, frame);
-    return PEER_ERR_NONE;
-}
-
-peer_err_t peer_send_video(peer_handle_t handle, esp_peer_video_frame_t* frame)
-{
-    if (handle == NULL) {
-        return PEER_ERR_INVALID_ARG;
-    }
-    peer_t *peer = (peer_t *)handle;
-    assert(peer->options.role == PEER_ROLE_PUBLISHER);
-
-    esp_peer_send_video(peer->connection, frame);
     return PEER_ERR_NONE;
 }

@@ -26,25 +26,15 @@
 static void media_lib_scheduler(const char *name, media_lib_thread_cfg_t *cfg)
 {
     // Thread names by components:
-    // esp_capture: venc_0, aenc_0, buffer_in, AUD_SRC
+    // esp_capture: aenc_0, buffer_in, AUD_SRC
     // av_render: Adec, ARender
     // livekit: lk_peer_sub, lk_peer_pub, lk_eng_stream
 
-    if (strcmp(name, "venc_0") == 0) {
-#if CONFIG_IDF_TARGET_ESP32S3
-        // Large stack size required for H264 when not using a hardware encoder
-        cfg->stack_size = 20 * 1024;
-#endif
-        cfg->priority = 10;
-    } else if (strcmp(name, "aenc_0") == 0) {
+    if (strcmp(name, "aenc_0") == 0) {
         // Large stack size required for Opus
         cfg->stack_size = 40 * 1024;
-#if CONFIG_CUBEE_DEVICE_AUTH_VALIDATION && CONFIG_IDF_TARGET_ESP32S3
         // 编码有界消费上行 PCM；先给播放解码和 AFE 内部处理运行机会。
         cfg->priority = 4;
-#else
-        cfg->priority = 10;
-#endif
         cfg->core_id = 1;
     } else if (strcmp(name, "buffer_in") == 0) {
         cfg->stack_size = 6 * 1024;
@@ -63,17 +53,9 @@ static void media_lib_scheduler(const char *name, media_lib_thread_cfg_t *cfg)
         cfg->core_id = 1;
     } else if (strcmp(name, "Adec") == 0) {
         cfg->stack_size = 40 * 1024;
-#if CONFIG_CUBEE_DEVICE_AUTH_VALIDATION && CONFIG_IDF_TARGET_ESP32S3
         // 解码不再等待 CPU0 的同步 AEC；两块 PCM 的背压保留，不能扩大积压。
         cfg->priority = 6;
         cfg->core_id = 1;
-#elif CONFIG_CUBEE_DEVICE_AUTH_VALIDATION
-        cfg->priority = 5;
-        cfg->core_id = 0;
-#else
-        cfg->priority = 15;
-        cfg->core_id = 0;
-#endif
     } else if (strcmp(name, "ARender") == 0) {
         cfg->priority = 20;
     }

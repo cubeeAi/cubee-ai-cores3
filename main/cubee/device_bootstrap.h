@@ -33,7 +33,3 @@ void SetCubeeVoiceRoomDesired(bool joined);
 
 // 供显示适配器读取状态快照，不包含连接凭据。
 CubeeVoiceState GetCubeeVoiceState();
-
-// 仅投递来源，实际媒体取消由常驻会话后台执行。
-enum class CubeeInterruptSource { kButton = 1, kTouch = 2 };
-bool RequestCubeeVoiceInterrupt(CubeeInterruptSource source);

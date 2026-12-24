@@ -8,14 +8,9 @@ issues: "https://github.com/espressif/esp-webrtc-solution/issues"
 tags:
    - "Multimedia"
    - "Player"
-   - "Video"
    - "Render"
 
 dependencies:
   espressif/esp_audio_codec: "~2.5"
-  espressif/esp_video_codec: "~0.5"
   espressif/esp_audio_effects: "~1.3"
-  espressif/esp_image_effects: "~1.1"
-  # CoreS3 已验证基线使用 1.6.2，本地补丁保持其版本。
-  espressif/esp_codec_dev: "~1.6.2"
   tempotian/media_lib_utils: "~0.9"

@@ -18,7 +18,6 @@ idf_component_register(
         esp_peer
         esp_websocket_client
         ${LK_JSON_COMPONENT}
-        khash
         mbedtls
         nanopb
 )

@@ -104,7 +104,8 @@ namespace maintenance {
 Activity::Activity():active_(true){}
 Activity::~Activity()=default;
 cubee_result_t QueueDiagnostics(uint64_t,const char*,const cubee_log_config_t& cfg) {
-    assert(cfg.enabled && cfg.categories==CUBEE_LOG_AUDIO);
+    assert(cfg.issued_sec==1800000000);
+    assert(cfg.enabled ? cfg.categories==CUBEE_LOG_AUDIO : cfg.categories==(CUBEE_LOG_SYSTEM|CUBEE_LOG_NETWORK));
     return CUBEE_DONE;
 }
 }
@@ -274,6 +275,17 @@ int main() {
             log('bad',['sensor']), log('duplicate',['system','system']), 'P 1'])
         self.assertEqual(self.acks(messages), [('ok',True,'ACCEPTED'),('ok',True,'DONE'),
             ('bad',False,'BAD_PAYLOAD'), ('duplicate',False,'BAD_PAYLOAD')])
+
+    def test_logging_disable_keeps_categories_and_conflicts_do_not_replay_success(self):
+        def log(enabled, categories):
+            body = json.loads(command('switch')[2:])
+            body.update(ts=1800000000, payload=dict(identifier='diagnosticLogging',
+                        value=dict(enabled=enabled, categories=categories)))
+            return 'S '+json.dumps(body)
+        messages, _ = self.run_case(['C', log(False,['system','network']), 'P 0',
+                                      log(False,['network','system']), log(True,['audio'])])
+        self.assertEqual(self.acks(messages), [('switch',True,'ACCEPTED'),('switch',True,'DONE'),
+                                                ('switch',True,'DONE'), ('switch',False,'BAD_PAYLOAD')])
 
     def test_room_commands_complete_after_handoff_or_cancel(self):
         def room(req, target):

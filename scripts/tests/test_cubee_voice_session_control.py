@@ -44,14 +44,7 @@ int main(int argc,char** argv) {
         auto result=control.Handle(text("topic"),text("sender"),text("body"),
             cJSON_GetObjectItem(root,"now")->valuedouble,
             static_cast<int64_t>(cJSON_GetObjectItem(root,"mono")->valuedouble));
-        if (argc > 1 && std::string(argv[1]) == "--interrupt-details") {
-            std::string code="stale";
-            int result=control.InterruptAck(text("sender"),text("body"),"agent-worker","int-1","speech-1",&code);
-            std::cout << result << "|" << code << "\n";
-        }
-        else if (argc > 1 && std::string(argv[1]) == "--interrupt-ack")
-            std::cout << control.InterruptAck(text("sender"),text("body"),"agent-worker","int-1","speech-1") << "\n";
-        else if (argc > 1 && std::string(argv[1]) == "--interruptions")
+        if (argc > 1 && std::string(argv[1]) == "--interruptions")
             std::cout << result.output_interrupted << "\n";
         else if (argc > 1)
             std::cout << result.output_id << "|" << result.output_started << "|" << result.output_ended << "\n";
@@ -102,30 +95,6 @@ int main(int argc,char** argv) {
         self.assertEqual(ack['target'], 'agent')
         self.assertEqual(ack['payload']['inputMessageId'], 'input-1')
         self.assertNotIn('outputTurnId', ack['payload'])
-
-    def test_interrupt_ack_matches_sender_session_request_and_output(self):
-        """ACK 只收口本次匹配请求，不能凭旧别名或错误来源确认。"""
-        ack=dict(schemaVersion=1,topic='cubee.voice.control.v1',type='ack',ackOf='int-1',
-            sessionId='session-1',deviceId='TEST-001',source='agent',target='device',
-            payload=dict(ok=True,code='ACCEPTED',outputSegmentId='speech-1'))
-        values=[ack,dict(ack,sessionId='old'),dict(ack,ackOf='old'),
-            dict(ack,payload=dict(ok=True,code='ACCEPTED',outputSegmentId='other')),
-            dict(ack,payload=dict(ok=False,code='BUSY',outputSegmentId='speech-1'))]
-        result=subprocess.run([str(self.binary),'--interrupt-ack'],input='\n'.join(self.message(value) for value in values)+'\n',
-            capture_output=True,text=True,check=True).stdout.splitlines()
-        self.assertEqual(result,['1','0','0','0','-1'])
-
-    def test_interrupt_diagnostics_only_export_safe_matching_codes(self):
-        """诊断不记录自由文本，错误来源不输出此前请求的枚举。"""
-        ack=dict(schemaVersion=1,topic='cubee.voice.control.v1',type='ack',ackOf='int-1',
-            sessionId='session-1',deviceId='TEST-001',source='agent',target='device',
-            payload=dict(ok=False,code='OUTPUT_MISMATCH',outputSegmentId='speech-1'))
-        values=[ack,dict(ack,payload=dict(ok=False,code='private text\n',outputSegmentId='speech-1')),
-                dict(ack,sessionId='old')]
-        result=subprocess.run([str(self.binary),'--interrupt-details'],
-            input='\n'.join(self.message(value) for value in values)+'\n',
-            capture_output=True,text=True,check=True).stdout.splitlines()
-        self.assertEqual(result,['-1|OUTPUT_MISMATCH','-1|UNKNOWN','0|'])
 
     def test_untrusted_or_mismatched_source_dropped(self):
         for sender in ('user:123', 'device:TEST-001', 'agent:', 'server-worker'):

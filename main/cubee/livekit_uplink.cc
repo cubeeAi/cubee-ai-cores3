@@ -280,15 +280,8 @@ struct LivekitUplink::Impl {
     };
     std::array<OutputObservation, 8> outputs{};
     std::string session_id, device_id;
-    std::string latest_output, latest_sender;
-    bool touch_interrupt = false, button_interrupt = false;
+    std::string latest_output;
     bool output_generating = false;
-    uint64_t interrupt_sequence = 0;
-    struct PendingInterrupt {
-        std::string request, output, sender, body;
-        int64_t started_ms = 0;
-        bool retried = false;
-    } interrupt;
     uint32_t playback_sequence = 0;
     esp_capture_handle_t capture = nullptr;
     livekit_room_handle_t room = nullptr;
@@ -547,9 +540,6 @@ bool LivekitUplink::Start(const VoiceConnection& connection, bool trace_enabled,
     xQueueReset(self.control_queue);
     self.control.Start(connection.session_id, connection.identity.substr(7));
     self.source.full_duplex = connection.full_duplex;
-    self.touch_interrupt = connection.touch_interrupt;
-    self.button_interrupt = connection.button_interrupt;
-    self.interrupt_sequence = 0;
     self.source.downlink_busy = [&self]() {
         av_render_fifo_stat_t fifo{};
         return self.source.audio.IsPcmPlaybackActive() ||
@@ -573,7 +563,6 @@ bool LivekitUplink::Start(const VoiceConnection& connection, bool trace_enabled,
     self.audio_render = audio_render_alloc_handle(&sink_config);
     av_render_cfg_t render_config{};
     render_config.audio_render = self.audio_render;
-    render_config.sync_mode = AV_RENDER_SYNC_NONE;
     render_config.audio_raw_fifo_size = 8192;
     render_config.allow_drop_data = true;
     render_config.nonblocking_audio = true;
@@ -677,10 +666,8 @@ void LivekitUplink::Stop() {
         xQueueReset(self.control_queue);
     self.control.Stop();
     self.outputs = {};
-    self.interrupt = {};
     self.output_generating = false;
     self.latest_output.clear();
-    self.latest_sender.clear();
     self.source.downlink_busy = {};
     self.session_id.clear();
     self.device_id.clear();
@@ -708,29 +695,12 @@ void LivekitUplink::Poll() {
          ++count) {
         timeval now{};
         gettimeofday(&now, nullptr);
-        std::string ack_code;
-        const auto ack = self.control.InterruptAck(
-            packet.sender, std::string_view(packet.body, packet.size), self.interrupt.sender,
-            self.interrupt.request, self.interrupt.output, &ack_code);
-        if (ack) {
-            ESP_LOGI(kTag, "INTERRUPT_ACK reqId=%s outputId=%s result=%d code=%s",
-                     self.interrupt.request.c_str(), self.interrupt.output.c_str(), ack,
-                     ack_code.c_str());
-            self.interrupt = {};
-            if (ack < 0)
-                self.sink.failed.store(true);
-            continue;
-        }
         auto result = self.control.Handle(
             kVoiceControlTopic, packet.sender, std::string_view(packet.body, packet.size),
             now.tv_sec + now.tv_usec / 1000000.0, esp_timer_get_time() / 1000);
         if (result.output_started) {
-            // 新输出已取代旧输出，旧打断的迟到 ACK 或超时不能终止新回复。
-            if (self.interrupt.output != result.output_id)
-                self.interrupt = {};
             self.output_generating = true;
             self.latest_output = result.output_id;
-            self.latest_sender = packet.sender;
         }
         if (result.output_ended && result.output_id == self.latest_output)
             self.output_generating = false;
@@ -771,85 +741,7 @@ void LivekitUplink::Poll() {
             self.end_request_id = result.request_id;
         }
     }
-    if (!self.interrupt.request.empty()) {
-        const auto elapsed = esp_timer_get_time() / 1000 - self.interrupt.started_ms;
-        if (elapsed >= 1500) {
-            ESP_LOGE(kTag, "INTERRUPT_ACK_TIMEOUT reqId=%s outputId=%s",
-                     self.interrupt.request.c_str(), self.interrupt.output.c_str());
-            self.interrupt = {};
-            self.sink.failed.store(true);
-        } else if (elapsed >= 750 && !self.interrupt.retried) {
-            self.interrupt.retried = true;
-            PublishInterrupt();
-        }
-    }
     self.PublishPlaybackMetrics();
-}
-
-// 在原会话后台可靠发送同一请求，不阻塞输入/输出任务。
-bool LivekitUplink::PublishInterrupt() {
-    auto& self = *impl_;
-    livekit_data_payload_t payload{reinterpret_cast<uint8_t*>(self.interrupt.body.data()),
-                                   self.interrupt.body.size()};
-    char* destination = self.interrupt.sender.data();
-    livekit_data_publish_options_t options{};
-    options.payload = &payload;
-    options.topic = const_cast<char*>(kVoiceControlTopic);
-    options.destination_identities = &destination;
-    options.destination_identities_count = 1;
-    return self.room && livekit_room_publish_data(self.room, &options) == LIVEKIT_ERR_NONE;
-}
-
-// 显式打断先清本地旧输出，只有匹配 ACK 才收口请求，下一意图才允许新音频入队。
-bool LivekitUplink::RequestInterrupt(bool touch) {
-    auto& self = *impl_;
-    if (!self.room || self.stopping.load() || !self.joined.load() ||
-        !self.interrupt.request.empty() ||
-        !(touch ? self.touch_interrupt : self.button_interrupt) || self.latest_output.empty() ||
-        !self.source.downlink_busy || (!self.output_generating && !self.source.downlink_busy()))
-        return false;
-    if (!self.StopDownlink())
-        return false;
-    const auto request = "int-" + std::to_string(esp_timer_get_time());
-    const auto sequence = ++self.interrupt_sequence;
-    timeval now{};
-    gettimeofday(&now, nullptr);
-    const double seconds = now.tv_sec + now.tv_usec / 1000000.0;
-    auto* root = cJSON_CreateObject();
-    if (!root) {
-        self.sink.failed.store(true);
-        return false;
-    }
-    cJSON_AddNumberToObject(root, "schemaVersion", 1);
-    cJSON_AddStringToObject(root, "topic", kVoiceControlTopic);
-    cJSON_AddStringToObject(root, "type", "output.interrupt");
-    cJSON_AddStringToObject(root, "reqId", request.c_str());
-    cJSON_AddStringToObject(root, "sessionId", self.session_id.c_str());
-    cJSON_AddStringToObject(root, "deviceId", self.device_id.c_str());
-    cJSON_AddStringToObject(root, "source", "device");
-    cJSON_AddStringToObject(root, "target", "agent");
-    cJSON_AddNumberToObject(root, "seq", sequence);
-    cJSON_AddNumberToObject(root, "ts", seconds);
-    cJSON_AddNumberToObject(root, "expiresAt", seconds + 1.5);
-    auto* body = cJSON_AddObjectToObject(root, "payload");
-    if (body) {
-        cJSON_AddStringToObject(body, "outputSegmentId", self.latest_output.c_str());
-        cJSON_AddStringToObject(body, "interruptSource", touch ? "TOUCH" : "BUTTON");
-    }
-    char buffer[1025];
-    const bool encoded = body && cJSON_PrintPreallocated(root, buffer, sizeof(buffer), false);
-    cJSON_Delete(root);
-    if (!encoded) {
-        self.sink.failed.store(true);
-        return false;
-    }
-    self.interrupt = {request, self.latest_output,          self.latest_sender,
-                      buffer,  esp_timer_get_time() / 1000, false};
-    const bool sent = PublishInterrupt();
-    ESP_LOGI(kTag, "INTERRUPT_SENT reqId=%s outputId=%s source=%s sent=%d",
-             self.interrupt.request.c_str(), self.interrupt.output.c_str(),
-             touch ? "TOUCH" : "BUTTON", sent);
-    return true;
 }
 
 bool LivekitUplink::EndRequested() const { return impl_->end_requested; }

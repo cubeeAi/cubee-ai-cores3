@@ -23,10 +23,6 @@ class VoiceSessionControl {
 public:
     void Start(const std::string& session_id, const std::string& device_id);
     void Stop();
-    // 返回 0 表示无关，1 表示接受，-1 表示拒绝；可选 ack_code 仅输出受限诊断枚举。
-    int InterruptAck(std::string_view sender, std::string_view body,
-                     std::string_view expected_sender, std::string_view request,
-                     std::string_view output, std::string* ack_code = nullptr) const;
     // now 保留 Unix 秒小数；mono_ms 只用于缓存期限，避免校时改变幂等窗口。
     VoiceControlResult Handle(std::string_view topic, std::string_view sender,
                               std::string_view body, double now, int64_t mono_ms);

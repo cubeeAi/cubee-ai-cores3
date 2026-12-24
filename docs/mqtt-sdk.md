@@ -6,13 +6,19 @@
 
 - [启动入口](../main/cubee/device_bootstrap.cc) 加载出厂身份、完成校时，注册 `writeProperty`、`ota.switch` 和语音响应回调。[网络任务](../main/network.cc) 回送 Wi-Fi 事件，调用 `cubee_session_service` 并执行 SDK 请求的 Wi-Fi 操作。
 - SDK 负责 TLS、订阅、分片、消息校验、命令去重、回执重放、PUBACK 和退避。桌宠任务执行属性操作，异步动作结束后调用 `cubee_device_complete`。日志、OTA、遥测和语音请求通过 [同一发送入口](../main/cubee/transport.cc) 发送。
-- 语音响应须同时匹配当前连接代次、`startVoiceSession` 和正在等待的 `reqId`。LiveKit 仍负责媒体。语音跟踪配置保留原有跨重启存储。
+- 语音响应须同时匹配当前连接代次、`startVoiceSession` 和正在等待的 `reqId`。SDK 回调内读取 `root` 并提取建会字段，业务任务使用令牌前再次核对有效期。LiveKit 负责音频和普通数据包。语音跟踪配置保留原有跨重启存储。
 
 ## 桌宠选择的策略
 
 - `cubee_session_create_with_policy` 开启保留消息过滤和 QoS 1 强制检查。凭据或订阅被拒后，网络任务暂停重试。用户重新启动语音后台时恢复。服务器暂不可用时继续退避。
-- `cubee_device_register_command_with_intent` 为属性写入注册语义键。相同请求编号对应不同属性或值时返回 `BAD_PAYLOAD`。诊断配置在回调内读取 `root`，异步任务只持有解析结果。
+- `cubee_device_register_command_with_intent` 为属性写入注册语义键。相同请求编号对应不同属性或值时返回 `BAD_PAYLOAD`。SDK 在同一条命令的校验和执行阶段复用 `intent`。诊断配置只解析一次，异步任务保留类别、开关和原始下发时间。
 - 取消入房时返回 `CANCELLED`。升级前用 `cubee_device_pending` 检查未完成的动作和待确认的回执。
+
+## 启动与降级
+
+OTA 和 MQTT 借用同一次读取的出厂身份。首次启动和重新初始化 Wi-Fi 驱动时应用 SDK 的常供电低延迟策略。若设备拒绝关闭省电模式，记录错误并继续连接。
+
+OTA 正常时由 SDK 上报版本。初始化失败时仍用 `cubee_version` 生成快照和报告，保留桌宠原有的 ELF 标识和复位原因。镜像摘要不可读时省略摘要，运行分区不可读时仅使用应用内描述。诊断日志与版本上报共用本次启动编号。
 
 ## 更新 SDK
 
