@@ -13,9 +13,11 @@ class CubeeRssiTelemetryTest(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         path = Path(cls.temp.name)
-        (path / 'mqtt_client.h').write_text('''#pragma once
-typedef void* esp_mqtt_client_handle_t;
-int esp_mqtt_client_enqueue(esp_mqtt_client_handle_t,const char*,const char*,int,int,int,bool);
+        (path / 'cubee_session.h').write_text('''#pragma once
+#include <cstdint>
+struct cubee_session_t; struct cubee_device_t;
+enum cubee_channel_t {CUBEE_CHANNEL_TELEMETRY};
+enum cubee_status_t {CUBEE_OK,CUBEE_SEND_FAILED};
 ''')
         (path / 'esp_log.h').write_text('''#pragma once
 #define ESP_LOGI(tag,...) ((void)(tag))
@@ -46,14 +48,14 @@ int esp_wifi_sta_get_ap_info(wifi_ap_record_t* ap) {
     ap->rssi = rssi;
     return wifi_result;
 }
-int esp_mqtt_client_enqueue(void* client, const char* topic, const char* data,
-                            int len, int qos, int retain, bool store) {
-    assert(client == reinterpret_cast<void*>(1));
-    assert(std::string(topic) == "cubee/TEST-001/telemetry");
-    assert(qos == 0 && retain == 0 && store);
+cubee_status_t cubee::Send(uint64_t epoch, cubee_channel_t channel, const char* data,
+                           int qos, uint64_t ticket) {
+    assert(epoch==1 && channel==CUBEE_CHANNEL_TELEMETRY && !ticket);
+    const auto len=std::string(data).size();
+    assert(qos==0);
     ++attempts;
     std::cout << "message " << std::string(data, len) << "\n";
-    return enqueue_result;
+    return enqueue_result<0 ? CUBEE_SEND_FAILED : CUBEE_OK;
 }
 int main() {
     cubee::RssiTelemetry telemetry;
@@ -61,7 +63,7 @@ int main() {
     int64_t now_ms;
     while (std::cin >> command >> now_ms >> random_value >> rssi >> wifi_result >> enqueue_result) {
         now_us = now_ms * 1000;
-        if (command == 'C') telemetry.Connect(reinterpret_cast<void*>(1), "TEST-001");
+        if (command == 'C') telemetry.Connect(1);
         else if (command == 'D') telemetry.Disconnect();
         else if (command == 'T') telemetry.SetVoiceTraceEnabled(rssi != 0);
         else if (command == 'J') telemetry.SetVoiceRoomJoined(rssi != 0);

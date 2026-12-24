@@ -20,8 +20,10 @@ class CubeeVersionTelemetryTest(unittest.TestCase):
         if not (cjson / 'cJSON.c').exists() or not Path('/usr/include/openssl/sha.h').exists():
             raise unittest.SkipTest('需要本机已有 cJSON 源码和 OpenSSL 开发库')
         headers = {
-            'mqtt_client.h': '''typedef void* esp_mqtt_client_handle_t;
-int esp_mqtt_client_enqueue(esp_mqtt_client_handle_t,const char*,const char*,int,int,int,bool);''',
+            'cubee_session.h': '''#include <cstdint>
+struct cubee_session_t; struct cubee_device_t;
+enum cubee_channel_t {CUBEE_CHANNEL_TELEMETRY};
+enum cubee_status_t {CUBEE_OK,CUBEE_SEND_FAILED};''',
             'esp_log.h': '''#define ESP_LOGI(tag,...) ((void)(tag))
 #define ESP_LOGW(tag,...) ((void)(tag))''',
             'esp_timer.h': '#include <cstdint>\nint64_t esp_timer_get_time();',
@@ -140,13 +142,15 @@ int psa_hash_finish(psa_hash_operation_t* operation,uint8_t* digest,size_t size,
     return PSA_SUCCESS;
 }
 int psa_hash_abort(psa_hash_operation_t* operation) { operation->data.clear(); return 0; }
-int esp_mqtt_client_enqueue(void* client,const char* topic,const char* data,
-                            int len,int qos,int retain,bool store) {
-    assert(client==reinterpret_cast<void*>(1));
-    assert(qos==1 && retain==0 && store);
+cubee_status_t cubee::Send(uint64_t epoch, cubee_channel_t channel, const char* data,
+                           int qos, uint64_t ticket) {
+    assert(epoch==1 && channel==CUBEE_CHANNEL_TELEMETRY && !ticket);
+    const auto len=std::string(data).size();
+    assert(qos==1);
+    const auto topic="cubee/TEST-001/telemetry";
     bool fail=fail_enqueue<0 || (fail_enqueue>0 && --fail_enqueue==0);
     std::cout<<"MSG|"<<!fail<<"|"<<topic<<"|"<<std::string(data,len)<<"\n";
-    return fail ? -2 : 1;
+    return fail ? CUBEE_SEND_FAILED : CUBEE_OK;
 }
 int main() {
     auto telemetry=std::make_unique<cubee::VersionTelemetry>();
@@ -155,15 +159,15 @@ int main() {
         if(line.empty()) continue;
         switch(line[0]) {
             case 'N': fault=line.substr(2); break;
-            case 'I': telemetry->Initialize("TEST-001"); break;
+            case 'I': telemetry->Initialize(); break;
             case 'C': telemetry->Connect(); break;
             case 'D': telemetry->Disconnect(); break;
             case 'R': telemetry=std::make_unique<cubee::VersionTelemetry>();
-                      telemetry->Initialize("TEST-001"); break;
+                      telemetry->Initialize(); break;
             case 'Q': fail_enqueue=std::stoi(line.substr(2)); break;
             case 'W': wall=std::stoll(line.substr(2)); break;
             case 'P': now_us=std::stoll(line.substr(2))*1000;
-                      telemetry->Poll(reinterpret_cast<void*>(1)); break;
+                      telemetry->Poll(1); break;
         }
         std::cout<<"STATE|"<<metadata_reads<<"|"<<partition_reads<<"|"<<random_calls<<"|"
                  <<hash_bytes<<"|"<<max_chunk<<"|"<<telemetry->NextDelayMs()<<"\n";

@@ -1,8 +1,8 @@
 #pragma once
 
-#include <mqtt_client.h>
 #include <cstdint>
 #include <string>
+#include "transport.h"
 
 namespace cubee {
 
@@ -10,7 +10,7 @@ namespace cubee {
 class RssiTelemetry {
 public:
     // 两个订阅确认后开始，每次 MQTT 重连重新选择首包延迟。
-    void Connect(esp_mqtt_client_handle_t client, const std::string& device_id);
+    void Connect(uint64_t epoch);
 
     // 在 MQTT 客户端销毁前解除引用，不补发离线期间的历史采样。
     void Disconnect();
@@ -32,7 +32,7 @@ public:
 
     // 仅在实际入房/离房后调用；变化增量立即调度，不重置全量定时器。
     void SetVoiceRoomJoined(bool joined) {
-        if (have_voice_room_ && voice_room_joined_ != joined && client_) {
+        if (have_voice_room_ && voice_room_joined_ != joined && epoch_) {
             room_dirty_ = true;
             retry_after_us_ = 0;
         }
@@ -44,8 +44,7 @@ public:
     uint32_t NextDelayMs() const;
 
 private:
-    esp_mqtt_client_handle_t client_ = nullptr;
-    std::string topic_;
+    uint64_t epoch_ = 0;
     int64_t next_sample_us_ = 0, next_full_us_ = 0, retry_after_us_ = 0;
     int rssi_ = 0, reported_rssi_ = 0;
     bool valid_sample_ = false, have_baseline_ = false;

@@ -11,6 +11,7 @@ idf_component_register(
         cubee/audio_runtime_trace.cc
         cubee/device_bootstrap.cc
         cubee/maintenance.cc
+        cubee/transport.cc
         cubee/diagnostics.cc
         cubee/livekit_uplink.cc
         cubee/rssi_telemetry.cc
@@ -22,7 +23,7 @@ idf_component_register(
         main.cc
         network.cc
     INCLUDE_DIRS "." "audio" "boards/common" "boards/m5stack/core-s3"
-    PRIV_REQUIRES cubee_ota cubee_log cubee_identity cubee_provisioning app_update esp_app_format
+    PRIV_REQUIRES cubee_session cubee_ota cubee_log cubee_identity cubee_provisioning app_update esp_app_format
         esp_system esp_netif esp_event esp_wifi esp_timer esp_partition nvs_flash
         esp_driver_gpio esp_driver_i2c esp_driver_i2s esp_driver_spi esp_lcd
         esp_psram esp_hw_support mbedtls bootloader_support esp_pm

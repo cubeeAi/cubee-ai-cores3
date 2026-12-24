@@ -1,0 +1,8 @@
+menu "Cubee device"
+    config CUBEE_DEVICE_LOW_LATENCY
+        bool "Check the desktop MQTT read poll budget at build time"
+        default n
+        help
+            Require the consumer's ESP-MQTT configuration to use the tested
+            50 ms poll timeout. Apply profiles/deskpet.defaults in the project.
+endmenu

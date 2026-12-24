@@ -1,14 +1,10 @@
 #pragma once
-#include <cJSON.h>
-#include <mqtt_client.h>
-#include <cstdint>
+#include <cubee_device.h>
+#include <cubee_log.h>
 
 namespace cubee::maintenance {
-// 日志任务仅持有本次启动的标识和接单代次，不缓存 MQTT 句柄。
+constexpr unsigned kCategories = CUBEE_LOG_SYSTEM | CUBEE_LOG_NETWORK | CUBEE_LOG_AUDIO;
 void StartDiagnostics(const char* device, const char* boot);
-const char* QueueDiagnostics(const cJSON* root, const char* req);
-uint32_t Session();
-int64_t UtcMs();
-bool Send(uint32_t epoch, const char* topic, const char* json, int qos);
-void Reply(esp_mqtt_client_handle_t source, uint32_t epoch, const char* req, const char* code);
+// SDK 持有接单与重投记录，日志任务只接收已校验的配置与异步句柄。
+cubee_result_t QueueDiagnostics(uint64_t handle, const char* req, const cubee_log_config_t& config);
 }  // namespace cubee::maintenance

@@ -102,8 +102,8 @@ python scripts/provision_cubee_device.py --port /dev/ttyACM0 --credentials "$HOM
 | [启动入口](main/main.cc) · [配网](main/network.cc) | 初始化外设、热点配网、保存网络和断线重连 |
 | [CoreS3 硬件](main/boards/m5stack/core-s3) | 供电、I²C、音频、触摸和 LVGL 表情 |
 | [音频](main/audio) | 单路采集，待机检测、回声消除、语音活动检测和 PCM 播放 |
-| [Cubee 会话](main/cubee) | MQTT 认证、属性指令、语音建会、LiveKit、会话退出和遥测 |
-| [Cubee ESP SDK](third_party/cubee-sdk/components) | 出厂身份、离线配网、版本快照、签名 OTA 和持续诊断日志 |
+| [桌宠业务](main/cubee) | 属性校验与执行、语音建会、LiveKit、会话退出和遥测 |
+| [Cubee ESP SDK](third_party/cubee-sdk/components) | 出厂身份、离线配网、[MQTT 会话与命令回执](docs/mqtt-sdk.md)、版本快照、签名 OTA 和持续诊断日志 |
 | [分区表](partitions.csv) · [依赖锁](dependencies.lock) | 固件布局和可重复构建依赖 |
 
 先构建再跑主机测试，以便测试使用已下载的 cJSON。主机需要 Python 3、GCC/G++、OpenSSL 开发库和 libopus。注意检查输出中的跳过项。

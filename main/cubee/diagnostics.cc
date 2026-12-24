@@ -10,13 +10,13 @@
 #include "cubee_log_store.h"
 #include "device_bootstrap.h"
 #include "maintenance.h"
+#include "transport.h"
 
 namespace cubee::maintenance {
 namespace {
-constexpr unsigned categories = CUBEE_LOG_SYSTEM | CUBEE_LOG_NETWORK | CUBEE_LOG_AUDIO;
 constexpr char tag[] = "CoreDiagnostics";
 struct Command {
-    uint32_t epoch;
+    uint64_t handle;
     cubee_log_config_t config;
     char req[129];
 };
@@ -24,7 +24,7 @@ QueueHandle_t queue;
 const char* boot_id;
 cubee_log_store_t store;
 cubee_log_t logs;
-uint32_t reported = 0;
+uint64_t reported = 0;
 int64_t replay_after = 0, retry_after = 0;
 char packet[CUBEE_LOG_BYTES + 1];
 
@@ -35,33 +35,36 @@ void Record(unsigned category, const char* name, const char* message,
                     message);
 }
 
+void Complete(const Command& cmd, cubee_result_t result) {
+    auto rc = cubee_device_complete(Device(), cmd.handle, result);
+    if (rc != CUBEE_OK && rc != CUBEE_SEND_FAILED)
+        ESP_LOGE(tag, "diagnostic completion failed: %d", rc);
+}
+
 void Apply(const Command& cmd) {
-    // 与普通属性一致，先确认接单，再写入 Flash 和报告实际值。
-    Reply(nullptr, cmd.epoch, cmd.req, "ACCEPTED");
     auto result = cubee_log_apply(&store, &cmd.config, cmd.req);
     if (result == CUBEE_LOG_APPLIED) {
         cubee_log_restore(&store, &logs);
         retry_after = replay_after = 0;
     }
     reported = 0;
-    Reply(nullptr, cmd.epoch, cmd.req,
-          result == CUBEE_LOG_INVALID    ? "BAD_PAYLOAD"
-          : result == CUBEE_LOG_IO_ERROR ? "INTERNAL_ERROR"
-                                         : "DONE");
+    Complete(cmd, result == CUBEE_LOG_INVALID    ? CUBEE_BAD_PAYLOAD
+                  : result == CUBEE_LOG_IO_ERROR ? CUBEE_INTERNAL_ERROR
+                                                 : CUBEE_DONE);
 }
 
-void Report(uint32_t epoch) {
+void Report(uint64_t epoch) {
     std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_CreateObject(), cJSON_Delete);
     if (root && cJSON_AddNumberToObject(root.get(), "schemaVersion", 1) &&
         cJSON_AddNumberToObject(root.get(), "ts", UtcMs() / 1000) &&
-        cubee_log_report(&logs, root.get(), categories) &&
+        cubee_log_report(&logs, root.get(), kCategories) &&
         cJSON_PrintPreallocated(root.get(), packet, sizeof(packet), false) &&
-        Send(epoch, "telemetry", packet, 1))
+        Send(epoch, CUBEE_CHANNEL_TELEMETRY, packet) == CUBEE_OK)
         reported = epoch;
 }
 
 // 一个任务串行处理配置、离线环形分区和发送游标。补报与实时包共享 SDK 限速。
-bool Drain(uint32_t epoch, int64_t now) {
+bool Drain(uint64_t epoch, int64_t now) {
     if (auto* line = cubee_log_pin_offline(&logs)) {
         const int lost = cubee_log_archive(&store, boot_id, line, logs.dropped);
         cubee_log_finish(&logs, lost >= 0);
@@ -82,11 +85,12 @@ bool Drain(uint32_t epoch, int64_t now) {
             return false;
         if (count > 0) {
             logs.next_send_ms = now + (strlen(packet) * 1000 + 4095) / 4096;
-            return !Send(epoch, "log", packet, 0) || cubee_log_advance(&store, logs.dropped);
+            return Send(epoch, CUBEE_CHANNEL_LOG, packet, 0) != CUBEE_OK ||
+                   cubee_log_advance(&store, logs.dropped);
         }
     }
     if (cubee_log_peek(&logs, boot_id, now, packet)) {
-        const bool sent = Send(epoch, "log", packet, 0);
+        const bool sent = Send(epoch, CUBEE_CHANNEL_LOG, packet, 0) == CUBEE_OK;
         if (!sent && epoch != Session())
             cubee_log_offline(&logs);
         cubee_log_finish(&logs, sent);
@@ -96,7 +100,7 @@ bool Drain(uint32_t epoch, int64_t now) {
 
 // 未开启时只等待配置和重连。开启后按半秒采样状态变化，不接管音频实时线程。
 void Worker(void*) {
-    uint32_t previous = 0;
+    uint64_t previous = 0;
     int64_t sample_after = 0;
     CubeeVoiceState last = CubeeVoiceState::kStarting;
     bool first = true;
@@ -107,7 +111,7 @@ void Worker(void*) {
         Activity guard;
         if (!guard) {
             if (received)
-                Reply(nullptr, cmd.epoch, cmd.req, "BUSY");
+                Complete(cmd, CUBEE_BUSY);
             continue;
         }
         if (received) {
@@ -192,14 +196,14 @@ void StartDiagnostics(const char* device, const char* boot) {
     ESP_LOGE(tag, "diagnostics disabled: check diag_log and memory");
 }
 
-const char* QueueDiagnostics(const cJSON* root, const char* req) {
+cubee_result_t QueueDiagnostics(uint64_t handle, const char* req,
+                                const cubee_log_config_t& config) {
     if (!queue)
-        return "INTERNAL_ERROR";
-    Command cmd{};
-    if (!cubee_log_parse(root, categories, &cmd.config) || strlen(req) >= sizeof(cmd.req))
-        return "BAD_PAYLOAD";
+        return CUBEE_INTERNAL_ERROR;
+    Command cmd{handle, config, {}};
+    if (strlen(req) >= sizeof(cmd.req))
+        return CUBEE_BAD_PAYLOAD;
     strcpy(cmd.req, req);
-    cmd.epoch = Session();
-    return cmd.epoch && xQueueSend(queue, &cmd, 0) == pdTRUE ? nullptr : "BUSY";
+    return xQueueSend(queue, &cmd, 0) == pdTRUE ? CUBEE_DEFERRED : CUBEE_BUSY;
 }
 }  // namespace cubee::maintenance

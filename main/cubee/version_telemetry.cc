@@ -207,10 +207,7 @@ std::string CreateReport() {
 // 未配置升级公钥时，离线日志也与普通版本报告共用启动身份。
 const char* VersionTelemetry::BootId() { return Installed().boot_id.c_str(); }
 
-void VersionTelemetry::Initialize(const std::string& device_id) {
-    topic_ = "cubee/" + device_id + "/telemetry";
-    Installed();
-}
+void VersionTelemetry::Initialize() { Installed(); }
 
 void VersionTelemetry::Connect() {
     connected_ = pending_ = true;
@@ -220,13 +217,12 @@ void VersionTelemetry::Connect() {
 
 void VersionTelemetry::Disconnect() { connected_ = false; }
 
-void VersionTelemetry::Poll(esp_mqtt_client_handle_t client) {
-    if (!connected_ || !pending_ || !client || esp_timer_get_time() < retry_after_us_)
+void VersionTelemetry::Poll(uint64_t epoch) {
+    if (!connected_ || !pending_ || !epoch || esp_timer_get_time() < retry_after_us_)
         return;
     if (body_.empty())
         body_ = CreateReport();
-    if (body_.empty() || esp_mqtt_client_enqueue(client, topic_.c_str(), body_.c_str(),
-                                                 body_.size(), 1, 0, true) < 0) {
+    if (body_.empty() || Send(epoch, CUBEE_CHANNEL_TELEMETRY, body_.c_str()) != CUBEE_OK) {
         retry_after_us_ = esp_timer_get_time() + kRetryUs;
         return;
     }

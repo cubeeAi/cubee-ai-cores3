@@ -1,5 +1,6 @@
 #include "voice_trace_control.h"
-#include "command_envelope.h"
+#include "diagnostics.h"
+#include "maintenance.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -20,9 +21,7 @@ constexpr int64_t kRetryUs = 1000000;
 
 }  // namespace
 
-void VoiceTraceControl::Load(const std::string& device_id) {
-    ack_topic_ = "cubee/" + device_id + "/cmd/ack";
-    telemetry_topic_ = "cubee/" + device_id + "/telemetry";
+void VoiceTraceControl::Load() {
     state_ = {};
     nvs_handle_t handle = 0;
     auto error = nvs_open("cubee", NVS_READONLY, &handle);
@@ -63,100 +62,85 @@ void VoiceTraceControl::SetSpeakerVolumeHandlers(
     apply_volume_ = apply;
 }
 
-std::optional<VoiceTraceControl::Command> VoiceTraceControl::Parse(const std::string& json) {
-    if (json.empty() || json.size() > kMaxCommandBytes || json.find('\0') != std::string::npos ||
-        json.find("\\u0000") != std::string::npos || !WithinNestingBudget(json))
-        return std::nullopt;
-    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
-        cJSON_ParseWithOpts(json.c_str(), nullptr, true), cJSON_Delete);
-    Command command;
-    if (!UniqueObject(root.get()) || !ReadRequestId(root.get(), command.req_id))
-        return std::nullopt;
-    command.result = "BAD_PAYLOAD";
-    const auto* schema = cJSON_GetObjectItemCaseSensitive(root.get(), "schemaVersion");
-    const auto* type = cJSON_GetObjectItemCaseSensitive(root.get(), "type");
-    if (!cJSON_IsNumber(schema) || schema->valuedouble != 1 || !cJSON_IsString(type))
-        return command;
-    if (std::strcmp(type->valuestring, "writeProperty") != 0) {
-        command.result = "UNSUPPORTED";
-        return command;
+// 语义键只包含受支持的属性和值。相同 reqId 重投会忽略发送时间的变化。
+uint64_t VoiceTraceControl::Intent(const cubee_message_t* m) {
+    const auto* id =
+        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m->payload, "identifier"));
+    const auto* value = cJSON_GetObjectItemCaseSensitive(m->payload, "value");
+    if (!id || m->size > 1024)
+        return 0;
+    if (!strcmp(id, "diagnosticLogging")) {
+        cubee_log_config_t config{};
+        if (!cubee_log_parse(m->root, maintenance::kCategories, &config))
+            return 0;
+        return 0x100 | (config.enabled ? 0x10 : 0) | config.categories;
     }
-    const auto* payload = cJSON_GetObjectItemCaseSensitive(root.get(), "payload");
-    if (!UniqueObject(payload))
-        return command;
-    const auto* identifier = cJSON_GetObjectItemCaseSensitive(payload, "identifier");
-    const auto* value = cJSON_GetObjectItemCaseSensitive(payload, "value");
-    if (!cJSON_IsString(identifier))
-        return command;
-    command.speaker_volume = std::strcmp(identifier->valuestring, "speakerVolume") == 0;
-    if (command.speaker_volume) {
-        // JSON 布尔、数字字符串、小数、非有限数与越界值均不能成为音量设置。
-        if (!cJSON_IsNumber(value) || !(value->valuedouble >= 0 && value->valuedouble <= 100) ||
-            value->valuedouble != value->valueint)
-            return command;
-        command.volume = value->valueint;
-        command.result = nullptr;
-        return command;
-    }
-    command.room = std::strcmp(identifier->valuestring, "voiceRoomJoined") == 0;
-    if (!command.room && std::strcmp(identifier->valuestring, "voiceTraceEnabled") != 0) {
-        command.result = "UNSUPPORTED";
-        return command;
-    }
-    if (!cJSON_IsBool(value))
-        return command;
-    command.enabled = cJSON_IsTrue(value);
-    command.result = nullptr;
-    return command;
+    if (!strcmp(id, "speakerVolume"))
+        return cJSON_IsNumber(value) && value->valuedouble == value->valueint &&
+                       value->valueint >= 0 && value->valueint <= 100
+                   ? 0x200 + value->valueint
+                   : 0;
+    if (!strcmp(id, "voiceTraceEnabled"))
+        return cJSON_IsBool(value) ? 0x300 + cJSON_IsTrue(value) : 0;
+    if (!strcmp(id, "voiceRoomJoined"))
+        return cJSON_IsBool(value) ? 0x400 + cJSON_IsTrue(value) : 0;
+    return UINT64_MAX;
 }
 
-bool VoiceTraceControl::Submit(const std::string& json, esp_mqtt_client_handle_t client) {
-    auto command = Parse(json);
-    if (!command)
-        return false;  // 无可靠 reqId 的坏包不能伪造业务回执。
-    if (command->room && !command->result) {
-        if (room_handler_)
-            return room_handler_(command->req_id, command->enabled);
-        command->result = "UNSUPPORTED";
+cubee_result_t VoiceTraceControl::Validate(void*, const cubee_message_t* m) {
+    maintenance::Activity guard;
+    if (!guard)
+        return CUBEE_BUSY;
+    const uint64_t key = Intent(m);
+    if (key == UINT64_MAX)
+        return CUBEE_UNSUPPORTED_TYPE;
+    return key ? CUBEE_DONE : CUBEE_BAD_PAYLOAD;
+}
+
+cubee_status_t VoiceTraceControl::Register(cubee_device_t* device, VoiceRoomControl& room) {
+    room_ = &room;
+    const cubee_route_t route{"writeProperty", this, Validate, Execute, nullptr, Intent};
+    return cubee_device_register_command(device, &route);
+}
+
+// 只有先前已通过 SDK 接单的消息才会到达这里。异步写入在实际完成时交回句柄。
+cubee_result_t VoiceTraceControl::Execute(void* ctx, uint64_t handle, const cubee_message_t* m) {
+    auto& self = *static_cast<VoiceTraceControl*>(ctx);
+    const auto* id =
+        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m->payload, "identifier"));
+    const auto* value = cJSON_GetObjectItemCaseSensitive(m->payload, "value");
+    if (!strcmp(id, "voiceRoomJoined"))
+        return self.room_->Request(handle, cJSON_IsTrue(value));
+    if (!strcmp(id, "voiceTraceEnabled"))
+        return self.Apply(m->req_id, cJSON_IsTrue(value));
+    if (!strcmp(id, "diagnosticLogging")) {
+        cubee_log_config_t cfg{};
+        if (!cubee_log_parse(m->root, maintenance::kCategories, &cfg))
+            return CUBEE_BAD_PAYLOAD;
+        return maintenance::QueueDiagnostics(handle, m->req_id, cfg);
     }
-    {
-        std::lock_guard lock(mutex_);
-        if (pending_.size() < 4) {
-            pending_.push_back(std::move(*command));
-            return true;
+    if (!self.apply_volume_ || !self.read_volume_)
+        return CUBEE_UNSUPPORTED_TYPE;
+    self.volume_handle_ = handle;
+    self.target_volume_ = value->valueint;
+    self.CheckVolume();
+    return CUBEE_DEFERRED;
+}
+
+// SDK 的普通回执只在本次启动内去重。保留原 NVS 记录，防止重启后旧命令重新开启跟踪。
+cubee_result_t VoiceTraceControl::Apply(const char* req, bool enabled) {
+    for (const auto& item : state_.entries) {
+        if (!strcmp(req, item.req_id)) {
+            actual_pending_ = true;
+            return enabled == (item.enabled != 0) ? CUBEE_DONE : CUBEE_BAD_PAYLOAD;
         }
     }
-    // 不持队列锁进入 MQTT；队列已满的命令没有受理，不写 NVS。
-    if (!PublishAck(client, *command, "BUSY")) {
-        ESP_LOGW(kTag, "BUSY_ACK_QUEUE_UNAVAILABLE");
-    }
-    return false;
-}
-
-bool VoiceTraceControl::PublishAck(esp_mqtt_client_handle_t client, const Command& command,
-                                   const char* code) const {
-    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_CreateObject(), cJSON_Delete);
-    if (!root)
-        return false;
-    cJSON_AddNumberToObject(root.get(), "schemaVersion", 1);
-    cJSON_AddStringToObject(root.get(), "reqId", command.req_id.c_str());
-    cJSON_AddBoolToObject(root.get(), "ok",
-                          std::strcmp(code, "ACCEPTED") == 0 || std::strcmp(code, "DONE") == 0);
-    cJSON_AddStringToObject(root.get(), "code", code);
-    cJSON_AddNumberToObject(root.get(), "ts", static_cast<double>(time(nullptr)));
-    char body[512];
-    return client && cJSON_PrintPreallocated(root.get(), body, sizeof(body), false) &&
-           esp_mqtt_client_enqueue(client, ack_topic_.c_str(), body, 0, 1, 0, true) >= 0;
-}
-
-// 最近八个成功命令跨 MQTT 重连和重启去重；同身份换值拒绝，旧命令不覆盖较新值。
-const char* VoiceTraceControl::Apply(const Command& command) {
     State saved = state_;
-    saved.enabled = command.enabled;
+    saved.enabled = enabled;
     auto& entry = saved.entries[saved.next];
     std::memset(entry.req_id, 0, sizeof(entry.req_id));
-    std::memcpy(entry.req_id, command.req_id.data(), command.req_id.size());
-    entry.enabled = command.enabled;
+    std::memcpy(entry.req_id, req, strlen(req));
+    entry.enabled = enabled;
     saved.next = (saved.next + 1) % saved.entries.size();
     nvs_handle_t handle = 0;
     auto error = nvs_open("cubee", NVS_READWRITE, &handle);
@@ -168,88 +152,51 @@ const char* VoiceTraceControl::Apply(const Command& command) {
     }
     if (error != ESP_OK) {
         ESP_LOGW(kTag, "CONFIG_SAVE_FAILED actual_value_unchanged");
-        return "INTERNAL_ERROR";
+        return CUBEE_INTERNAL_ERROR;
     }
     state_ = saved;
     actual_pending_ = true;
-    return "DONE";
+    return CUBEE_DONE;
 }
 
-void VoiceTraceControl::RememberSpeakerVolume(const Command& command) {
-    auto& entry = volume_history_[next_volume_history_];
-    entry = {};
-    std::memcpy(entry.req_id, command.req_id.data(), command.req_id.size());
-    entry.volume = static_cast<uint8_t>(command.volume);
-    next_volume_history_ = (next_volume_history_ + 1) % volume_history_.size();
-}
-
-void VoiceTraceControl::Poll(esp_mqtt_client_handle_t client) {
-    if (!connected_ || !client || esp_timer_get_time() < retry_after_us_)
+void VoiceTraceControl::CheckVolume() {
+    if (!volume_handle_)
         return;
-    if (!active_) {
-        std::lock_guard lock(mutex_);
-        if (!pending_.empty()) {
-            active_ = std::move(pending_.front());
-            pending_.pop_front();
-        }
-    }
-    if (active_) {
-        auto& command = *active_;
-        if (!command.result && command.speaker_volume && !command.started) {
-            for (const auto& entry : volume_history_) {
-                if (command.req_id == entry.req_id) {
-                    command.result = command.volume == entry.volume ? "DONE" : "BAD_PAYLOAD";
-                    volume_actual_pending_ = true;
-                    break;
-                }
-            }
-            if (!read_volume_ || !apply_volume_)
-                command.result = "UNSUPPORTED";
-        }
-        if (!command.result && !command.speaker_volume) {
-            for (const auto& entry : state_.entries) {
-                if (command.req_id == entry.req_id) {
-                    command.result =
-                        command.enabled == (entry.enabled != 0) ? "DONE" : "BAD_PAYLOAD";
-                    actual_pending_ = true;
-                    break;
-                }
-            }
-        }
-        if (!command.result) {
-            if (!command.started) {
-                if (!PublishAck(client, command, "ACCEPTED")) {
-                    retry_after_us_ = esp_timer_get_time() + kRetryUs;
-                    return;
-                }
-                command.started = true;
-            }
-            if (command.speaker_volume) {
-                const auto actual = apply_volume_(command.volume);
-                if (!actual)
-                    return;  // 主任务未完成；不等待、不提前 DONE，下轮最多 100ms 后观察。
-                command.result = *actual == command.volume ? "DONE" : "INTERNAL_ERROR";
-                if (*actual == command.volume)
-                    RememberSpeakerVolume(command);
-                volume_actual_pending_ = true;
-            } else {
-                command.result = Apply(command);
-            }
-        }
-        if (!PublishAck(client, command, command.result)) {
+    auto value = apply_volume_(target_volume_);
+    if (!value)
+        return;
+    auto status = cubee_device_complete(
+        Device(), volume_handle_, *value == target_volume_ ? CUBEE_DONE : CUBEE_INTERNAL_ERROR);
+    if (status != CUBEE_OK && status != CUBEE_SEND_FAILED)
+        ESP_LOGE(kTag, "volume completion failed: %d", status);
+    volume_handle_ = 0;
+    volume_actual_pending_ = true;
+}
+
+void VoiceTraceControl::Poll(uint64_t epoch) {
+    if (!connected_ || !epoch)
+        return;
+    CheckVolume();
+    if (esp_timer_get_time() < retry_after_us_)
+        return;
+    // 先补未确认结果，再按顺序处理命令。音量只有一个主任务执行槽。
+    for (int i = 0; i < CUBEE_PENDING + 2 * CUBEE_RECORDS && !volume_handle_; ++i) {
+        const auto rc = cubee_device_poll(Device());
+        if (rc == CUBEE_AGAIN)
+            break;
+        if (rc != CUBEE_OK) {
             retry_after_us_ = esp_timer_get_time() + kRetryUs;
             return;
         }
-        active_.reset();
     }
+    retry_after_us_ = 0;
     if (actual_pending_) {
         char body[128];
         const int length = snprintf(
             body, sizeof(body), "{\"schemaVersion\":1,\"ts\":%lld,\"voiceTraceEnabled\":%s}",
             static_cast<long long>(time(nullptr)), enabled() ? "true" : "false");
         if (length < 0 || length >= static_cast<int>(sizeof(body)) ||
-            esp_mqtt_client_enqueue(client, telemetry_topic_.c_str(), body, length, 1, 0, true) <
-                0) {
+            Send(epoch, CUBEE_CHANNEL_TELEMETRY, body) != CUBEE_OK) {
             retry_after_us_ = esp_timer_get_time() + kRetryUs;
             return;
         }
@@ -264,8 +211,7 @@ void VoiceTraceControl::Poll(esp_mqtt_client_handle_t client) {
                                         "{\"schemaVersion\":1,\"ts\":%lld,\"speakerVolume\":%d}",
                                         static_cast<long long>(time(nullptr)), volume);
             if (length < 0 || length >= static_cast<int>(sizeof(body)) ||
-                esp_mqtt_client_enqueue(client, telemetry_topic_.c_str(), body, length, 1, 0,
-                                        true) < 0) {
+                Send(epoch, CUBEE_CHANNEL_TELEMETRY, body) != CUBEE_OK) {
                 retry_after_us_ = esp_timer_get_time() + kRetryUs;
                 return;
             }
@@ -275,22 +221,14 @@ void VoiceTraceControl::Poll(esp_mqtt_client_handle_t client) {
     }
 }
 
-// 仅由消费命令的后台任务在 Poll 之后检查，避免升级打断在途操作。
-bool VoiceTraceControl::HasPendingCommand() const {
-    std::lock_guard lock(mutex_);
-    return active_.has_value() || !pending_.empty();
-}
-
 uint32_t VoiceTraceControl::NextDelayMs() const {
-    std::lock_guard lock(mutex_);
-    if (!connected_ ||
-        (!active_ && pending_.empty() && !actual_pending_ && !volume_actual_pending_))
+    if (!connected_)
         return 60000;
-    if (active_ && active_->speaker_volume && active_->started && !active_->result &&
-        retry_after_us_ <= esp_timer_get_time())
+    if (volume_handle_)
         return 100;
+    if (!retry_after_us_ && !actual_pending_ && !volume_actual_pending_)
+        return 60000;
     return static_cast<uint32_t>(
         std::max<int64_t>(1, (retry_after_us_ - esp_timer_get_time() + 999) / 1000));
 }
-
 }  // namespace cubee

@@ -14,9 +14,8 @@ constexpr char kTag[] = "CubeeTelemetry";
 constexpr int64_t kSampleUs = 10000000;
 }  // namespace
 
-void RssiTelemetry::Connect(esp_mqtt_client_handle_t client, const std::string& device_id) {
-    client_ = client;
-    topic_ = "cubee/" + device_id + "/telemetry";
+void RssiTelemetry::Connect(uint64_t epoch) {
+    epoch_ = epoch;
     next_sample_us_ = esp_timer_get_time();
     next_full_us_ = next_sample_us_ + static_cast<int64_t>(esp_random() % 60001) * 1000;
     retry_after_us_ = 0;
@@ -24,12 +23,12 @@ void RssiTelemetry::Connect(esp_mqtt_client_handle_t client, const std::string& 
 }
 
 void RssiTelemetry::Disconnect() {
-    client_ = nullptr;
+    epoch_ = 0;
     valid_sample_ = have_baseline_ = room_dirty_ = false;
 }
 
 void RssiTelemetry::Poll() {
-    if (!client_) {
+    if (!epoch_) {
         return;
     }
     const int64_t now = esp_timer_get_time();
@@ -70,9 +69,9 @@ void RssiTelemetry::Poll() {
     const int length = snprintf(body, sizeof(body), "{\"schemaVersion\":1,\"ts\":%lld%s%s%s%s}",
                                 static_cast<long long>(time(nullptr)), rssi_field, trace_field,
                                 room_field, volume_field);
-    // 普通采样采用 QoS 0；store=true 才能非阻塞入有界 MQTT outbox。
+    // 普通采样采用 QoS 0；通过统一会话发送。
     if (length < 0 || length >= static_cast<int>(sizeof(body)) ||
-        esp_mqtt_client_enqueue(client_, topic_.c_str(), body, length, 0, 0, true) < 0) {
+        Send(epoch_, CUBEE_CHANNEL_TELEMETRY, body, 0) != CUBEE_OK) {
         // 只保留最新值；房间变化最早一秒重试，普通 RSSI 故障仍保留十秒预算。
         const int64_t retry_us = room_dirty_ ? 1000000 : kSampleUs;
         retry_after_us_ = now + retry_us;
@@ -94,7 +93,7 @@ void RssiTelemetry::Poll() {
 }
 
 uint32_t RssiTelemetry::NextDelayMs() const {
-    if (!client_) {
+    if (!epoch_) {
         return 10000;
     }
     int64_t deadline = next_sample_us_;

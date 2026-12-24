@@ -13,7 +13,7 @@
 
 [SDK 095b99b](https://github.com/cubeeAi/cubee-device-esp-idf/tree/095b99b2a073049aa259bcf3dbc048ec47240d5f) 补充了 [版本快照](third_party/cubee-sdk/components/cubee_version)、[签名 OTA](third_party/cubee-sdk/components/cubee_ota) 和 [持续日志](third_party/cubee-sdk/components/cubee_log)，沿用 Apache-2.0。
 
-本仓库针对 ESP-IDF 6.1 调整了组件依赖和 cJSON 名称，哈希及公钥曲线检查改用 PSA Crypto 接口。设备会话由 [Cubee 语音后台](main/cubee/device_bootstrap.cc) 维护，[升级适配](main/cubee/maintenance.cc) 和 [诊断任务](main/cubee/diagnostics.cc) 共用同一 MQTT 连接。更新 SDK 时需保留这些适配并复测签名、断电恢复、回滚和离线日志。
+本仓库针对 ESP-IDF 6.1 调整了组件依赖和 cJSON 名称，哈希及公钥曲线检查改用 PSA Crypto 接口。同一提交的 [协议核心](third_party/cubee-sdk/components/cubee_device)、[MQTT 会话](third_party/cubee-sdk/components/cubee_session) 和 [会话测试及驱动桩](third_party/cubee-sdk/tests) 也沿用 Apache-2.0。SDK 会话负责连接和回执，[升级适配](main/cubee/maintenance.cc) 和 [诊断任务](main/cubee/diagnostics.cc) 共用同一 MQTT 连接。[CoreS3 适配清单](docs/mqtt-sdk.md) 记录了命令去重、取消、升级互斥及连接策略的差异。更新 SDK 时需保留这些适配并复测签名、断电恢复、回滚和离线日志。
 
 ## 媒体组件
 

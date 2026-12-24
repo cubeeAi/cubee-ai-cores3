@@ -1,4 +1,4 @@
-"""使用真实 MQTT 分流、回执映射和 SDK 日志解析器，替换硬件与网络调用。"""
+"""验证 OTA 专项交接、升级互斥与 SDK 会话票据转交。"""
 import subprocess
 import tempfile
 import unittest
@@ -16,19 +16,6 @@ class MaintenanceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             headers = {
-                'mqtt_client.h': r'''#pragma once
-#include <string>
-using esp_mqtt_client_handle_t = void*;
-struct esp_mqtt_event_t { void* client; char* data; };
-esp_mqtt_event_t posted{};
-std::string topic, body;
-int esp_mqtt_dispatch_custom_event(void*,esp_mqtt_event_t* event) {posted=*event; return 0;}
-int esp_mqtt_client_enqueue(void*,const char* t,const char* b,int,int,int,bool) {
-    topic=t; body=b; return 19;
-}
-int esp_mqtt_client_get_outbox_size(void*) {return 0;}
-int esp_mqtt_client_publish(void*,const char*,const char*,int,int,int) {return 0;}
-''',
                 'esp_log.h': '#define ESP_LOGW(...) ((void)0)\n#define ESP_ERROR_CHECK(x) ((void)(x))',
                 'esp_ota_ops.h': '''enum {ESP_OK,ESP_OTA_IMG_PENDING_VERIFY};
 using esp_ota_img_states_t=int;
@@ -48,63 +35,57 @@ void cubee_identity_clear(cubee_identity_t*);''',
 #include <cassert>
 #include "maintenance.cc"
 #include "cubee_log.h"
-bool idle=true;
-bool CubeeCanUpdate() {return idle;}
-bool cubee_ota_busy() {return false;}
-uint32_t ack=0;
-std::string submitted_wire;
-void cubee_ota_puback(uint64_t epoch,uint32_t ticket) {
-    assert(epoch==cubee::maintenance::Session()); ack=ticket;
+bool idle=true, pending=false, accept=true;
+uint64_t epoch=0x100000001ULL, ack=0;
+std::string submitted_wire, rejection;
+bool CubeeCanUpdate(){ return idle; }
+bool cubee_ota_busy(){ return false; }
+bool cubee_device_pending(cubee_device_t*){ return pending; }
+cubee_device_t* cubee::Device(){ return nullptr; }
+uint64_t cubee::Session(){return epoch;}
+void cubee_ota_puback(uint64_t gen,uint32_t ticket) {
+    assert(gen==epoch); ack=ticket;
 }
 bool cubee_ota_submit(const char* wire,size_t size) {
+    if (!accept) return false;
     submitted_wire.assign(wire,size); return true;
 }
-namespace cubee::maintenance {
-unsigned selected=0;
-const char* QueueDiagnostics(const cJSON* root,const char*) {
-    cubee_log_config_t config{};
-    if (!cubee_log_parse(root, CUBEE_LOG_AUDIO|CUBEE_LOG_SYSTEM|CUBEE_LOG_NETWORK,&config))
-        return "BAD_PAYLOAD";
-    selected=config.categories; return nullptr;
-}
+cubee_status_t cubee::Send(uint64_t gen,cubee_channel_t kind,const char* json,int qos,uint64_t t) {
+    if (gen!=epoch) return CUBEE_STALE;
+    assert(qos==1);
+    if (t) {
+        assert(kind==CUBEE_CHANNEL_EVENT && t==23);
+        maintenance::Published(nullptr,gen,t);
+    } else {
+        assert(kind==CUBEE_CHANNEL_ACK);
+        rejection=json;
+    }
+    return CUBEE_OK;
 }
 int main() {
     using namespace cubee::maintenance;
-    void* transport=&ack;
-    prefix="cubee/unit/";
     ready=true;
-    Attach(transport);
-    auto epoch=Session();
-    assert(Publish(nullptr,epoch,CUBEE_OTA_EVENT,"{}",23));
-    Dispatch(&posted); assert(topic=="cubee/unit/event");
-    Published(18,false); assert(!ack);
-    Published(19,true); assert(!ack);
-    assert(Publish(nullptr,epoch,CUBEE_OTA_VERSION,"{}",24));
-    Dispatch(&posted); Offline(); Published(19,false); assert(!ack);
-    Detach(); Stopped(); Attach(transport);
-    assert(!Publish(nullptr,epoch,CUBEE_OTA_ACK,"{}",25));
-    assert(Publish(nullptr,Session(),CUBEE_OTA_ACK,"{}",26));
-    Dispatch(&posted); Published(19,false); assert(ack==26);
+    assert(!Publish(nullptr,epoch-1,CUBEE_OTA_EVENT,"{}",23) && !ack);
+    assert(Publish(nullptr,epoch,CUBEE_OTA_EVENT,"{}",23) && ack==23);
     idle=false; assert(!Acquire(nullptr)); idle=true;
-    Submitted(); assert(!Acquire(nullptr)); Drained(Snapshot());
-    auto route = [&](std::string wire) {Activity guard; return Route(wire,transport,guard);};
-    std::string log=R"({"schemaVersion":1,"reqId":"c1","ts":1800000000,"type":"writeProperty","payload":{"identifier":"diagnosticLogging","value":{"enabled":true,"categories":["audio"]}}})";
+    pending=true; assert(!Acquire(nullptr)); pending=false;
+    {Activity guard;assert(guard && !Acquire(nullptr));}
     assert(Acquire(nullptr));
-    assert(route(log) && selected==0 && body.find("BUSY")!=std::string::npos);
+    {Activity guard;assert(!guard);}
     users.store(0);
-    assert(route(log) && selected==CUBEE_LOG_AUDIO);
-    assert(route(log.replace(log.find("audio"),5,"sensor")) && body.find("BAD_PAYLOAD")!=std::string::npos);
-    assert(!route(R"({"reqId":"c2","type":"writeProperty","payload":{"identifier":"speakerVolume"}})"));
     const std::string ota=R"({"reqId":"o1","type":"ota.switch","payload":{"taskId":987654321098765432,"data":")"
         +std::string(3000,'t')+R"("}})";
-    assert(route(ota) && submitted_wire==ota);
-    submitted_wire.clear();
-    assert(route(R"({"reqId":"o2","type":"ota.switch","type":"writeProperty"})") && submitted_wire.empty());
+    cubee_message_t message{};
+    message.req_id="o1";message.wire=ota.c_str();message.size=ota.size();
+    assert(OnOta(nullptr,&message) && submitted_wire==ota);
+    accept=false;
+    assert(OnOta(nullptr,&message) && rejection.find("BUSY")!=std::string::npos);
     ready=false;
-    assert(route(ota) && submitted_wire.empty() && body.find("SAFETY_LIMIT")!=std::string::npos);
+    assert(OnOta(nullptr,&message) && rejection.find("SAFETY_LIMIT")!=std::string::npos);
 }
 ''')
             includes = ['-I'+str(d) for d in (path, ROOT/'main/cubee', json, SDK/'cubee_log/include',
+                                              SDK/'cubee_device/include', SDK/'cubee_session/include',
                                               SDK/'cubee_ota/include', SDK/'cubee_version/include')]
             for src in [json/'cJSON.c', SDK/'cubee_log/src/cubee_log.c']:
                 subprocess.run(['gcc','-std=c11',*includes,'-c',src,'-o',path/(src.stem+'.o')], check=True)

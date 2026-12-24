@@ -1,5 +1,7 @@
 #include "network.h"
+#include <mutex>
 #include "board.h"
+#include "cubee_ota.h"
 #include "cubee_provisioning.h"
 
 #include <esp_event.h>
@@ -99,15 +101,119 @@ bool LoadNetwork(wifi_config_t& station) {
     esp_restart();
 }
 
-// 只在普通联网成功后启动，配网试连期间没有第二个重连来源。
+// 交接前只记录 STA 事实，交接后严格按事件顺序通知 SDK。
+std::mutex wifi_mutex;
+std::atomic<cubee_session_t*> active{nullptr};
+bool started = false, associated = false;
+std::atomic<bool> paused{false}, stopped{false};
+void (*rejected)() = nullptr;
+void NetworkEvent(void*, esp_event_base_t base, int32_t id, void*) {
+    std::lock_guard lock(wifi_mutex);
+    cubee_wifi_event_t event;
+    if (base == WIFI_EVENT) {
+        switch (id) {
+            case WIFI_EVENT_STA_START:
+                started = true;
+                event = CUBEE_WIFI_STARTED;
+                break;
+            case WIFI_EVENT_STA_CONNECTED:
+                associated = true;
+                event = CUBEE_WIFI_ASSOCIATED;
+                break;
+            case WIFI_EVENT_STA_DISCONNECTED:
+                associated = false;
+                online = false;
+                event = CUBEE_WIFI_DOWN;
+                break;
+            case WIFI_EVENT_STA_STOP:
+                started = associated = false;
+                online = false;
+                event = CUBEE_WIFI_STOPPED;
+                break;
+            default:
+                return;
+        }
+    } else if (id == IP_EVENT_STA_GOT_IP) {
+        online = associated;
+        event = CUBEE_WIFI_GOT_IP;
+    } else if (id == IP_EVENT_STA_LOST_IP) {
+        online = false;
+        event = CUBEE_WIFI_LOST_IP;
+    } else
+        return;
+    if (auto* session = active.load())
+        cubee_device_wifi(cubee_session_device(session), event);
+    if (event == CUBEE_WIFI_STOPPED)
+        stopped = true;
+}
+
+// Wi-Fi 驱动由产品操作，关联、DHCP、MQTT 以及升级期间的恢复预算由 SDK 统一决策。
 void MaintainNetwork(void*) {
+    cubee_action_t pending = CUBEE_IDLE;
+    int64_t retry_after = 0;
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(5000));
-        if (!online.load())
-            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
+        vTaskDelay(pdMS_TO_TICKS(200));
+        auto* session = active.load();
+        if (!session) {
+            // 仅首次 SNTP 同步之前沿用配网阶段的重试。
+            if (!online && esp_timer_get_time() >= retry_after) {
+                ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_connect());
+                retry_after = esp_timer_get_time() + 5000000;
+            }
+            continue;
+        }
+        if (pending != CUBEE_IDLE) {
+            if (!stopped.exchange(false))
+                continue;
+            if (pending == CUBEE_REBUILD_WIFI) {
+                ESP_ERROR_CHECK(esp_wifi_deinit());
+                wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+                ESP_ERROR_CHECK(esp_wifi_init(&init));
+                ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+                ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+                wifi_config_t station{};
+                if (!LoadNetwork(station))
+                    abort();
+                ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &station));
+            }
+            ESP_ERROR_CHECK(esp_wifi_start());
+            pending = CUBEE_IDLE;
+        }
+        if (paused)
+            continue;
+        cubee_action_t action = CUBEE_IDLE;
+        const auto rc = cubee_session_service(session, cubee_ota_busy(), &action);
+        if (rc == CUBEE_REJECTED) {
+            paused = true;
+            rejected();
+            continue;
+        }
+        if (rc != CUBEE_OK && rc != CUBEE_AGAIN)
+            ESP_LOGW("CubeeNetwork", "session service: %d", rc);
+        if (action == CUBEE_CONNECT_WIFI && esp_wifi_connect() != ESP_OK)
+            cubee_device_wifi(cubee_session_device(session), CUBEE_WIFI_DOWN);
+        if (action == CUBEE_RESTART_WIFI || action == CUBEE_REBUILD_WIFI) {
+            stopped = false;
+            ESP_ERROR_CHECK(esp_wifi_stop());
+            pending = action;
+        }
     }
 }
 }  // namespace
+
+void UseCubeeSession(cubee_session_t* session, void (*on_rejected)()) {
+    std::lock_guard lock(wifi_mutex);
+    auto* device = cubee_session_device(session);
+    if (started)
+        cubee_device_wifi(device, CUBEE_WIFI_STARTED);
+    if (associated)
+        cubee_device_wifi(device, CUBEE_WIFI_ASSOCIATED);
+    if (online)
+        cubee_device_wifi(device, CUBEE_WIFI_GOT_IP);
+    rejected = on_rejected;
+    active.store(session);
+}
+void ResumeCubeeSession() { paused = false; }
 
 // 启动时允许轻触切换网络，已有网络连不上时保持重试，不自动暴露配置页。
 void ConnectNetwork(Board& board) {
@@ -116,12 +222,9 @@ void ConnectNetwork(Board& board) {
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_event_handler_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP,
-        [](void*, esp_event_base_t, int32_t, void*) { online.store(true); }, nullptr));
-    ESP_ERROR_CHECK(esp_event_handler_register(
-        WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
-        [](void*, esp_event_base_t, int32_t, void*) { online.store(false); }, nullptr));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, NetworkEvent, nullptr));
+    ESP_ERROR_CHECK(
+        esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, NetworkEvent, nullptr));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     wifi_config_t station{};
     const bool known = LoadNetwork(station);
@@ -142,6 +245,6 @@ void ConnectNetwork(Board& board) {
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    if (xTaskCreate(MaintainNetwork, "wifi", 3072, nullptr, 3, nullptr) != pdPASS)
+    if (xTaskCreate(MaintainNetwork, "wifi", 6144, nullptr, 3, nullptr) != pdPASS)
         abort();
 }

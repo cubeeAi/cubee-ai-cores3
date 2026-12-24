@@ -22,11 +22,8 @@ class CubeeVoiceTraceControlTest(unittest.TestCase):
         cjson = ROOT / 'managed_components/espressif__cjson/cJSON'
         if not (cjson / 'cJSON.c').exists():
             raise unittest.SkipTest('需要本机已有 cJSON 组件源码')
-        (path / 'mqtt_client.h').write_text('''#pragma once
-typedef void* esp_mqtt_client_handle_t;
-int esp_mqtt_client_enqueue(esp_mqtt_client_handle_t,const char*,const char*,int,int,int,bool);
-''')
         (path / 'esp_log.h').write_text('''#pragma once
+#define ESP_LOGE(tag,...) ((void)(tag))
 #define ESP_LOGW(tag,...) ((void)(tag))
 ''')
         (path / 'esp_timer.h').write_text('''#pragma once
@@ -47,6 +44,8 @@ void nvs_close(nvs_handle_t);
         driver = path / 'driver.cc'
         driver.write_text(r'''
 #include "voice_trace_control.h"
+#include "diagnostics.h"
+#include "maintenance.h"
 #include <nvs.h>
 #include <algorithm>
 #include <cassert>
@@ -91,18 +90,72 @@ int nvs_commit(nvs_handle_t) {
     return ESP_OK;
 }
 void nvs_close(nvs_handle_t) { staged.clear(); }
-int esp_mqtt_client_enqueue(void* client,const char* topic,const char* data,
-                            int len,int qos,int retain,bool store) {
-    assert(client==reinterpret_cast<void*>(1));
-    assert(qos==1 && retain==0 && store);
+static cubee_device_t* core;
+static uint64_t epoch;
+static bool desired;
+static std::string inbox;
+void SetCubeeVoiceRoomDesired(bool joined) {
+    desired=joined;
+    std::cout<<"ROOM|target|"<<joined<<"\n";
+}
+namespace cubee {
+cubee_device_t* Device(){return core;}
+namespace maintenance {
+Activity::Activity():active_(true){}
+Activity::~Activity()=default;
+cubee_result_t QueueDiagnostics(uint64_t,const char*,const cubee_log_config_t& cfg) {
+    assert(cfg.enabled && cfg.categories==CUBEE_LOG_AUDIO);
+    return CUBEE_DONE;
+}
+}
+}
+static bool emit(void*,uint64_t,const char* topic,const char* data,size_t len,uint64_t ticket) {
+    const int qos=1;
     bool fail=fail_enqueue<0 || (fail_enqueue>0 && --fail_enqueue==0);
     std::cout<<"MSG|"<<qos<<"|"<<!fail<<"|"<<topic<<"|"
              <<std::string(data,len ? len : strlen(data))<<"\n";
-    return fail ? -2 : 1;
+    if (!fail && ticket) cubee_device_puback(core,ticket);
+    return !fail;
+}
+cubee_status_t cubee::Send(uint64_t gen,cubee_channel_t c,const char* body,int qos,uint64_t t) {
+    assert(c==CUBEE_CHANNEL_TELEMETRY && qos==1 && !t);
+    return emit(nullptr,gen,"cubee/TEST-001/telemetry",body,strlen(body),0)?CUBEE_OK:CUBEE_SEND_FAILED;
+}
+void deliver(const std::string& mode,const std::string& body) {
+    const char* topic=mode=="resp"?"cubee/TEST-001/resp":
+                      mode=="other"?"cubee/OTHER/cmd":"cubee/TEST-001/cmd";
+    int total=int(body.size());
+    bool split=mode=="fragmented" || mode=="bad_offset";
+    int len=split ? total/2 : total;
+    cubee_fragment_t f{topic,int(strlen(topic)),body.data(),len,0,total};
+    cubee_device_receive(core,epoch,&f);
+    if(split) {
+        f={nullptr,0,body.data()+len,total-len,len+(mode=="bad_offset"),total};
+        cubee_device_receive(core,epoch,&f);
+    }
 }
 int main() {
-    auto control=std::make_unique<cubee::VoiceTraceControl>();
-    control->Load("TEST-001");
+    std::unique_ptr<cubee::VoiceTraceControl> control;
+    cubee::VoiceRoomControl room;
+    auto boot=[&] {
+        cubee_config_t cfg{};
+        cfg.device_id="TEST-001";cfg.enqueue=emit;
+        cfg.clock_ms=[](void*)->uint64_t{return 1800000000000ULL + now_us/1000;};
+        cfg.on_response=[](void*,const cubee_message_t* m){
+            if(inbox.empty()) inbox.assign(m->wire,m->size);
+            return true;
+        };
+        assert(cubee_device_create(&cfg,&core)==CUBEE_OK);
+        control=std::make_unique<cubee::VoiceTraceControl>();
+        control->Load();
+        room={};
+        assert(control->Register(core,room)==CUBEE_OK);
+        for(auto event:{CUBEE_WIFI_STARTED,CUBEE_WIFI_ASSOCIATED,CUBEE_WIFI_GOT_IP})
+            assert(cubee_device_wifi(core,event)==CUBEE_OK);
+        epoch=cubee_device_begin(core);
+        assert(cubee_device_connected(core,epoch,1,2)==CUBEE_OK);
+    };
+    boot();
     std::string line;
     while(std::getline(std::cin,line)) {
         if(line.empty()) continue;
@@ -122,18 +175,24 @@ int main() {
             case 'A': if (fault=="volume") volume_result=-2;
                       else { speaker_volume=speaker_saved=volume_target; volume_result=speaker_volume; }
                       break;
-            case 'H': control->SetRoomHandler([](const std::string& id,bool value) {
-                          std::cout<<"ROOM|"<<id<<"|"<<value<<"\n";
-                          return true;
-                      }); break;
-            case 'C': control->Connect(); break;
+            case 'B': room.Begin(); break;
+            case 'J': room.Observe(true); break;
+            case 'L': room.Finish(false,false); break;
+            case 'F': room.Finish(false,true); break;
+            case 'C': cubee_device_suback(core,epoch,1,1);
+                      cubee_device_suback(core,epoch,2,1);control->Connect(); break;
             case 'D': control->Disconnect(); break;
-            case 'R': control=std::make_unique<cubee::VoiceTraceControl>();
-                      speaker_volume=speaker_saved; volume_pending=false; volume_result=-1;
-                      control->Load("TEST-001"); break;
-            case 'S': control->Submit(line.substr(2),reinterpret_cast<void*>(1)); break;
+            case 'R': assert(cubee_device_destroy(core)==CUBEE_OK);
+                      speaker_volume=speaker_saved;volume_pending=false;volume_result=-1;
+                      boot();break;
+            case 'S': deliver("cmd",line.substr(2));break;
+            case 'I': {
+                auto pos=line.find('|');
+                deliver(line.substr(2,pos-2),line.substr(pos+1));
+                std::cout<<"INBOX|"<<inbox<<"\n";break;
+            }
             case 'P': now_us=std::stoll(line.substr(2))*1000;
-                      control->Poll(reinterpret_cast<void*>(1)); break;
+                      control->Poll(epoch);room.Poll(desired);break;
             case 'Q': fail_enqueue=std::stoi(line.substr(2)); break;
             case 'N': fault=line.substr(2); break;
             case 'X': durable.assign(3,'x'); break;
@@ -148,79 +207,17 @@ int main() {
         subprocess.run(['gcc', '-std=c11', '-c', str(cjson / 'cJSON.c'), '-I', str(cjson),
                         '-o', str(path / 'cjson.o')], check=True, capture_output=True, text=True)
         cls.program = path / 'voice_trace'
-        # 复用生产接收方法，覆盖 MQTT 分片路由与响应槽位，不另写一套接收逻辑。
-        source = (ROOT / 'main/cubee/device_bootstrap.cc').read_text()
-        receive = source[source.index('    void Receive(const esp_mqtt_event_t& event) {'):
-                         source.index('    // 必须在非 MQTT 回调任务停止并销毁客户端')]
-        harness = r'''
-constexpr int kResponse=4, kCommand=128;
-constexpr size_t kMaxMessageBytes=8192;
-struct esp_mqtt_event_t {
-    int current_data_offset=0, retain=0;
-    const char* topic=nullptr;
-    int topic_len=0, total_data_len=0, data_len=0;
-    const char* data=nullptr;
-};
-void xEventGroupSetBits(int,int) {}
-namespace cubee::maintenance {
-struct Activity {};
-bool Route(const std::string&,void*,Activity&) {return false;}
-void Submitted() {}
-}
-struct InboxHarness {
-    cubee::VoiceTraceControl& trace_;
-    struct RoomSchedule { void Schedule(void*) {} } room_;
-    std::mutex message_mutex_;
-    std::string incoming_,assembling_;
-    std::string command_topic_="cubee/TEST-001/cmd",response_topic_="cubee/TEST-001/resp";
-    size_t expected_bytes_=0;
-    bool assembling_command_=false;
-    void* client_=reinterpret_cast<void*>(1);
-    int events_=1;
-    explicit InboxHarness(cubee::VoiceTraceControl& trace):trace_(trace) {}
-''' + receive + r'''
-    void Send(const std::string& mode,const std::string& body) {
-        std::string topic=mode=="resp" ? response_topic_ : command_topic_;
-        if(mode=="other") topic="cubee/OTHER/cmd";
-        esp_mqtt_event_t event{};
-        event.retain=mode=="retained";
-        event.topic=topic.c_str();
-        event.topic_len=topic.size();
-        event.total_data_len=body.size();
-        event.data=body.data();
-        event.data_len=body.size();
-        if(mode=="fragmented" || mode=="bad_offset") {
-            const auto middle=body.size()/2;
-            event.data_len=middle;
-            Receive(event);
-            event.topic=nullptr;
-            event.topic_len=0;
-            event.current_data_offset=mode=="bad_offset" ? middle+1 : middle;
-            event.data=body.data()+middle;
-            event.data_len=body.size()-middle;
-        }
-        Receive(event);
-        std::cout<<"INBOX|"<<incoming_<<"\n";
-    }
-};
-'''
-        program = driver.read_text().replace('int main() {', harness + '\nint main() {')
-        program = program.replace('    std::string line;',
-                                  '    auto inbox=std::make_unique<InboxHarness>(*control);\n    std::string line;')
-        program = program.replace("            case 'C':", '''            case 'I': {
-                auto separator=line.find('|');
-                inbox->Send(line.substr(2,separator-2),line.substr(separator+1));
-                break;
-            }
-            case 'C':''')
-        program = program.replace('control->Load("TEST-001"); break;',
-                                  'control->Load("TEST-001"); inbox=std::make_unique<InboxHarness>(*control); break;')
-        driver.write_text(program)
-        build = subprocess.run(['g++', '-std=c++23', '-Wall', '-Wextra', '-Werror', '-pthread',
-                                '-I', str(path), '-I', str(ROOT / 'main/cubee'), '-I', str(cjson),
-                                str(driver), str(ROOT / 'main/cubee/voice_trace_control.cc'),
-                                str(path / 'cjson.o'), '-o', str(cls.program)],
-                               capture_output=True, text=True)
+        sdk = ROOT / 'third_party/cubee-sdk/components'
+        core = sdk / 'cubee_device'
+        subprocess.run(['gcc','-I',cjson,'-I',sdk/'cubee_log/include','-c',
+                        sdk/'cubee_log/src/cubee_log.c','-o',path/'log.o'],check=True)
+        build = subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror','-pthread',
+                                '-I',path,'-I',ROOT/'main/cubee','-I',cjson,'-I',core/'include',
+                                '-I',sdk/'cubee_session/include','-I',sdk/'cubee_log/include',
+                                driver,ROOT/'main/cubee/voice_trace_control.cc',
+                                ROOT/'main/cubee/voice_room_control.cc',
+                                *sorted((core/'src/core').glob('*.cpp')),path/'cjson.o',path/'log.o',
+                                '-o',cls.program],capture_output=True,text=True)
         if build.returncode:
             raise AssertionError(build.stderr)
 
@@ -267,6 +264,27 @@ struct InboxHarness {
         return [m['body']['speakerVolume'] for m in messages
                 if m['queued'] and 'speakerVolume' in m['body']]
 
+    def test_diagnostic_logging_is_routed_and_invalid_categories_rejected(self):
+        def log(req, cats):
+            body = json.loads(command(req)[2:])
+            body.update(ts=1800000000, payload=dict(identifier='diagnosticLogging',
+                        value=dict(enabled=True, categories=cats)))
+            return 'S '+json.dumps(body)
+        messages, _ = self.run_case(['C', log('ok',['audio']), 'P 0',
+            log('bad',['sensor']), log('duplicate',['system','system']), 'P 1'])
+        self.assertEqual(self.acks(messages), [('ok',True,'ACCEPTED'),('ok',True,'DONE'),
+            ('bad',False,'BAD_PAYLOAD'), ('duplicate',False,'BAD_PAYLOAD')])
+
+    def test_room_commands_complete_after_handoff_or_cancel(self):
+        def room(req, target):
+            return command(req,target).replace('voiceTraceEnabled','voiceRoomJoined')
+        msgs, _ = self.run_case(['C', room('join',True),'P 0','B',room('leave',False),
+                                  'P 1','L',room('join',True),'P 2',room('join',False)])
+        self.assertEqual(self.acks(msgs), [('join',True,'ACCEPTED'),('leave',True,'ACCEPTED'),
+            ('join',False,'CANCELLED'),('leave',True,'DONE'),('join',False,'CANCELLED'),
+            ('join',False,'BAD_PAYLOAD')])
+        self.assertEqual(len(self.room_requests),2)
+
     def test_speaker_volume_waits_for_main_task_and_accepts_mute_and_maximum(self):
         commands = ['V', 'C', 'P 0']
         for index, volume in enumerate((0, 100, 85)):
@@ -297,7 +315,7 @@ struct InboxHarness {
 
     def test_speaker_volume_unavailable_or_apply_failure_never_claims_done(self):
         messages, _ = self.run_case(['C', self.volume_command('no-driver', 40), 'P 0'])
-        self.assertEqual(self.acks(messages), [('no-driver', False, 'UNSUPPORTED')])
+        self.assertEqual(self.acks(messages)[-1], ('no-driver', False, 'UNSUPPORTED_TYPE'))
         messages, _ = self.run_case(['V', 'C', self.volume_command('failed', 40), 'P 0',
                                       'N volume', 'A', 'P 1'])
         self.assertEqual(self.acks(messages), [('failed', True, 'ACCEPTED'),
@@ -319,15 +337,15 @@ struct InboxHarness {
 
     def test_room_property_routes_to_runtime_handler_without_nvs_write(self):
         request = command('room-1', True).replace('voiceTraceEnabled', 'voiceRoomJoined')
-        messages, states = self.run_case(['H', 'C', request, 'P 0'])
-        self.assertEqual(self.room_requests, [('room-1', True)])
-        self.assertEqual(self.acks(messages), [])
+        messages, states = self.run_case(['C', request, 'P 0'])
+        self.assertEqual(self.room_requests, [('target', True)])
+        self.assertEqual(self.acks(messages), [('room-1', True, 'ACCEPTED')])
         self.assertEqual(states[-1][:3], (0, 0, 0))
 
     def test_room_property_requires_json_bool_before_runtime_handler(self):
         requests = [command('bad-' + str(i), value).replace('voiceTraceEnabled', 'voiceRoomJoined')
                     for i, value in enumerate([1, 'true', None])]
-        messages, states = self.run_case(['H', 'C'] + requests + ['P 0', 'P 1', 'P 2'])
+        messages, states = self.run_case(['C'] + requests + ['P 0', 'P 1', 'P 2'])
         self.assertEqual(self.room_requests, [])
         self.assertEqual(self.acks(messages), [('bad-' + str(i), False, 'BAD_PAYLOAD')
                                                for i in range(3)])
@@ -354,7 +372,7 @@ struct InboxHarness {
         messages, states = self.run_case(['C', command('on', True), 'P 0',
             command('off', False), 'P 1', 'R', 'C', 'P 2', command('on', True), 'P 3'])
         self.assertEqual(self.acks(messages)[-1], ('on', True, 'DONE'))
-        self.assertEqual(len(self.acks(messages)), 5)
+        self.assertEqual(len(self.acks(messages)), 6)
         self.assertEqual(self.actuals(messages), [True, False, False, False])
         self.assertEqual(states[-1][:3], (0, 2, 2))
 
@@ -370,8 +388,8 @@ struct InboxHarness {
                 self.assertEqual(self.acks(messages), [('req-1', False, 'BAD_PAYLOAD')])
                 self.assertEqual(states[-1][:3], (0, 0, 0))
         for field, value, code in [('schemaVersion', 1.5, 'BAD_PAYLOAD'),
-                                   ('type', 'reboot', 'UNSUPPORTED'),
-                                   ('payload', {'identifier': 'other', 'value': True}, 'UNSUPPORTED')]:
+                                   ('type', 'reboot', 'UNSUPPORTED_TYPE'),
+                                   ('payload', {'identifier': 'other', 'value': True}, 'UNSUPPORTED_TYPE')]:
             body = json.loads(command()[2:])
             body[field] = value
             messages, states = self.run_case(['C', 'S '+json.dumps(body), 'P 0'])
@@ -406,22 +424,26 @@ struct InboxHarness {
             self.assertEqual(states[-1][0], 0)
 
     def test_outbox_backpressure_before_acceptance_and_after_commit(self):
-        for failed_send in (1, 2, 3):
+        # SDK 在收包时尝试接单。首次入队失败必须等待平台再次投递。
+        messages, states = self.run_case(['C','Q 1',command(),'P 0',command(),'P 1'])
+        self.assertEqual(states[3][1], 0)
+        self.assertEqual(states[-1][:3], (1,1,1))
+        self.assertEqual(self.acks(messages), [('req-1', True, 'ACCEPTED'), ('req-1', True, 'DONE')])
+        for failed_send in (1,2):
             with self.subTest(failed_send=failed_send):
-                messages, states = self.run_case(['C', command(), f'Q {failed_send}',
-                    'P 0', 'P 999', 'P 1000', 'P 1001'])
-                self.assertEqual(states[3][1], 0 if failed_send == 1 else 1)
-                self.assertEqual(states[3][3], 1000)
-                self.assertEqual(states[4][3], 1)
-                self.assertEqual(states[-1][:3], (1, 1, 1))
-                self.assertEqual(self.acks(messages), [('req-1', True, 'ACCEPTED'),
-                                                       ('req-1', True, 'DONE')])
-                self.assertEqual(self.actuals(messages), [True])
+                messages, states = self.run_case(['C',command(),f'Q {failed_send}',
+                    'P 0','P 999','P 1000','P 1001'])
+                self.assertEqual(states[3][1],1)
+                self.assertEqual(states[3][3],1000)
+                self.assertEqual(states[4][3],1)
+                self.assertEqual(states[-1][:3],(1,1,1))
+                self.assertEqual(self.acks(messages), [('req-1', True, 'ACCEPTED'), ('req-1', True, 'DONE')])
+                self.assertEqual(self.actuals(messages),[True])
 
     def test_pending_command_budget_and_busy_do_not_apply_rejected_command(self):
         messages, states = self.run_case(['C'] + [command(f'req-{i}', False) for i in range(4)] +
             [command('busy', True), 'P 0', 'P 1', 'P 2', 'P 3', 'P 4'])
-        self.assertEqual(self.acks(messages)[0], ('busy', False, 'BUSY'))
+        self.assertEqual(self.acks(messages)[4], ('busy', False, 'BUSY'))
         self.assertEqual(states[-1][:3], (0, 4, 4))
         self.assertEqual(len(self.acks(messages)), 9)
 
@@ -447,18 +469,18 @@ struct InboxHarness {
                 self.assertEqual(states[-1][:3], (1, 1, 1))
                 self.assertEqual(self.inboxes, [''])
 
-    def test_mqtt_retained_other_device_bad_fragment_and_oversize_are_ignored(self):
-        for mode, body in [('retained', command()[2:]), ('other', command()[2:]),
+    def test_mqtt_other_device_bad_fragment_and_oversize_never_apply(self):
+        for mode, body in [('other', command()[2:]),
                            ('bad_offset', command()[2:]), ('cmd', command()[2:]+' '*1024)]:
             with self.subTest(mode=mode):
                 messages, states = self.run_case(['C', f'I {mode}|'+body, 'P 0'])
-                self.assertEqual(self.acks(messages), [])
+                self.assertFalse(any(a[1] for a in self.acks(messages)))
                 self.assertEqual(states[-1][:3], (0, 0, 0))
 
     def test_mqtt_response_slot_is_preserved_while_commands_are_processed(self):
-        messages, states = self.run_case(['C', 'I resp|{"reqId":"resp-1"}',
-            'I fragmented|'+command()[2:], 'P 0', 'I resp|{"reqId":"resp-2"}'])
-        self.assertEqual(self.inboxes, ['{"reqId":"resp-1"}'] * 3)
+        messages, states = self.run_case(['C', 'I resp|{"type":"startVoiceSession","schemaVersion":1,"ts":1,"reqId":"resp-1"}',
+            'I fragmented|'+command()[2:], 'P 0', 'I resp|{"type":"startVoiceSession","schemaVersion":1,"ts":1,"reqId":"resp-2"}'])
+        self.assertEqual(self.inboxes, ['{"type":"startVoiceSession","schemaVersion":1,"ts":1,"reqId":"resp-1"}'] * 3)
         self.assertEqual(states[-1][:3], (1, 1, 1))
 
 

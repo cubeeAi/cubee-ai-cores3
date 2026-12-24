@@ -1,18 +1,18 @@
+#include "device_bootstrap.h"
+#include <optional>
 #include "audio_service.h"
 #include "board.h"
-#include <optional>
-#include "device_bootstrap.h"
-#include "livekit_uplink.h"
-#include "mqtt_reconnect_policy.h"
-#include "maintenance.h"
-#include "rssi_telemetry.h"
 #include "cubee_identity.h"
+#include "livekit_uplink.h"
+#include "maintenance.h"
+#include "network.h"
+#include "rssi_telemetry.h"
+#include "transport.h"
 #include "version_telemetry.h"
 #include "voice_connection.h"
 #include "voice_room_control.h"
 #include "voice_trace_control.h"
 
-#include <esp_crt_bundle.h>
 #include <esp_log.h>
 #include <esp_netif_sntp.h>
 #include <esp_random.h>
@@ -20,9 +20,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
-#include <mqtt_client.h>
 
 #include <cJSON.h>
+#include <sys/time.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -33,14 +33,11 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <sys/time.h>
 
 namespace {
 constexpr char kTag[] = "CubeeAuth";
-constexpr EventBits_t kConnected = 1, kSubscribed = 2, kResponse = 4, kDisconnected = 8,
-                      kFatal = 16, kMediaFailed = 32, kUserChanged = 64, kCommand = 128,
-                      kMediaControl = 256, kRemoteEnd = 512;
-constexpr size_t kMaxMessageBytes = 8192;
+constexpr EventBits_t kResponse = 4, kDisconnected = 8, kFatal = 16, kMediaFailed = 32,
+                      kUserChanged = 64, kCommand = 128, kMediaControl = 256, kRemoteEnd = 512;
 constexpr int64_t kRoomIdleTimeoutUs = 20LL * 60 * 1000000;
 
 // 生命周期覆盖整个应用，唤醒入口不持有后台对象或可失效的任务指针。
@@ -66,129 +63,115 @@ void ScheduleVolume(std::function<void()> task) {
     volume_task = std::move(task);
 }
 
-// 独占 MQTT 连接与内存会话，网络回调只接收有界数据并通知后台任务。
+// 常驻语音后台持有业务状态。SDK 独占 MQTT 客户端，借用的身份和回调与应用同寿命。
 class DeviceBootstrap {
 public:
-    ~DeviceBootstrap() { StopClient(); }
-
-    // MQTT 故障恢复复用本轮请求；手动退出后的下一次入房生成全新的请求 ID。
     void Run(AudioService& audio, const std::function<void(CubeeVoiceState)>& on_state) {
-        cubee::LivekitUplink uplink(audio);
         events_ = Control().events;
-        // 只从只读出厂分区取本产品凭据，普通配网和擦除用户设置不改变设备身份。
-        cubee_identity_t identity{};
-        if (cubee_identity_load("CUAIJHKHGYTH", &identity) != ESP_OK) {
-            ESP_LOGE(kTag, "Missing or invalid CoreS3 factory identity");
-            on_state(CubeeVoiceState::kMissingIdentity);
-            return;
-        }
-        device_id_ = identity.device_id;
-        secret_ = identity.secret;
-        host_ = identity.mqtt_host[0] ? identity.mqtt_host : "mqtt.cubee.chat";
-        int port = identity.mqtt_port ? identity.mqtt_port : 8883;
-        cubee_identity_clear(&identity);
-        if (!events_ || !SafeName(device_id_, 128, false) || secret_.empty() ||
-            secret_.size() > 512 || !SafeName(host_, 253, true) || port < 1 || port > 65535) {
-            ESP_LOGE(kTag, "CONFIG_REQUIRED: check factory_nvs credentials");
-            return;
-        }
-        trace_.Load(device_id_);
-        ConfigureSpeakerVolumeControl();
-        room_.Initialize(device_id_, [](bool joined) { SetCubeeVoiceRoomDesired(joined); });
-        trace_.SetRoomHandler([this](const std::string& req_id, bool joined) {
-            return room_.Submit(req_id, joined);
-        });
-        telemetry_.SetVoiceRoomJoined(false);
-        if (!SyncTime()) {
-            ESP_LOGE(kTag, "TIME_SYNC_FAILED");
-            return;
-        }
-        if (!cubee::maintenance::Ready())
-            versions_.Initialize(device_id_);
-        response_topic_ = "cubee/" + device_id_ + "/resp";
-        request_topic_ = "cubee/" + device_id_ + "/req";
-        command_topic_ = "cubee/" + device_id_ + "/cmd";
-
-        cubee::MqttReconnectPolicy reconnect;
-        // Wi-Fi 与必要校时就绪后首次立即连接；只有故障恢复才使用随机退避。
-        uint32_t delay_ms = 0;
-        ESP_LOGI(kTag, "MQTT_INITIAL_DELAY delay_ms=%lu", static_cast<unsigned long>(delay_ms));
-        while (true) {
-            // 只阻塞建会后台任务；长按意图由原事件保存，不启动并行连接流程。
-            if (delay_ms)
-                vTaskDelay(pdMS_TO_TICKS(delay_ms));
-            connected_us_.store(-1);
-            disconnected_us_.store(-1);
-            xEventGroupClearBits(events_, 0x3f);
-            cmd_id_ = resp_id_ = -1;
-            {
-                std::lock_guard lock(message_mutex_);
-                incoming_.clear();
-                assembling_.clear();
-                expected_bytes_ = 0;
+        if (!session_) {
+            if (cubee_identity_load("CUAIJHKHGYTH", &identity_) != ESP_OK) {
+                ESP_LOGE(kTag, "Missing or invalid CoreS3 factory identity");
+                on_state(CubeeVoiceState::kMissingIdentity);
+                return;
             }
-            esp_mqtt_client_config_t config{};
-            config.broker.address.hostname = host_.c_str();
-            config.broker.address.port = port;
-            config.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;
-            config.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
-            config.credentials.client_id = device_id_.c_str();
-            config.credentials.username = device_id_.c_str();
-            config.credentials.authentication.password = secret_.c_str();
-            config.session.keepalive = 40;
-            config.network.disable_auto_reconnect = true;
-            config.network.timeout_ms = 10000;
-            config.buffer.size = 2048;
-            config.buffer.out_size = 1024;
-            config.outbox.limit = 16384;
-            config.task.stack_size = 8192;
-            client_ = esp_mqtt_client_init(&config);
-            if (!client_ ||
-                esp_mqtt_client_register_event(client_, MQTT_EVENT_ANY, &DeviceBootstrap::OnEvent,
-                                               this) != ESP_OK ||
-                esp_mqtt_client_start(client_) != ESP_OK) {
+            if (!SyncTime()) {
+                cubee_identity_clear(&identity_);
+                ESP_LOGE(kTag, "TIME_SYNC_FAILED");
+                return;
+            }
+            device_id_ = identity_.device_id;
+            trace_.Load();
+            ConfigureSpeakerVolumeControl();
+            telemetry_.SetVoiceRoomJoined(false);
+            if (!cubee::maintenance::Ready())
+                versions_.Initialize();
+            if (!StartSession()) {
                 ESP_LOGE(kTag, "MQTT_INIT_FAILED");
-                StopClient();
+                cubee_identity_clear(&identity_);
                 return;
             }
-            auto bits = Wait(kConnected, 20000);
-            if ((bits & (kConnected | kDisconnected | kFatal)) == kConnected) {
-                ESP_LOGI(kTag, "AUTHENTICATED tls=verified");
-                bits = Wait(kSubscribed, 10000);
-                if (resp_id_ > 0 && cmd_id_ > 0 &&
-                    (bits & (kSubscribed | kDisconnected | kFatal)) == kSubscribed) {
-                    ESP_LOGI(kTag, "SUBSCRIPTIONS_CONFIRMED cmd=1 resp=1");
-                    telemetry_.Connect(client_, device_id_);
-                    trace_.Connect();
-                    room_.Connect();
-                    if (!cubee::maintenance::Ready())
-                        versions_.Connect();
-                    cubee::maintenance::Attach(client_);
-                    if (xEventGroupGetBits(events_) & (kDisconnected | kFatal))
-                        cubee::maintenance::Offline();
-                    RunRoomLoop(uplink, on_state);
-                }
+        } else {
+            xEventGroupClearBits(events_, kFatal);
+            ResumeCubeeSession();
+        }
+        cubee::LivekitUplink uplink(audio);
+        while (true) {
+            // 事件先清后查，避免漏掉刚到达的双订阅确认。
+            xEventGroupClearBits(events_, kCommand);
+            if (xEventGroupGetBits(events_) & kFatal)
+                return;
+            epoch_ = cubee::Session();
+            if (!epoch_) {
+                xEventGroupWaitBits(events_, kCommand | kFatal, pdFALSE, pdFALSE, portMAX_DELAY);
+                continue;
             }
-            bits = xEventGroupGetBits(events_);
-            StopClient();
-            if (bits & kFatal) {
-                ESP_LOGE(kTag, "AUTH_OR_PROTOCOL_REJECTED");
+            xEventGroupClearBits(events_, kDisconnected | kMediaFailed | kRemoteEnd | kResponse);
+            telemetry_.Connect(epoch_);
+            trace_.Connect();
+            if (!cubee::maintenance::Ready())
+                versions_.Connect();
+            RunRoomLoop(uplink, on_state);
+            media_ = nullptr;
+            on_media_state_ = {};
+            connection_ = {};
+            versions_.Disconnect();
+            trace_.Disconnect();
+            telemetry_.Disconnect();
+            if (xEventGroupGetBits(events_) & kFatal) {
+                request_id_.clear();
                 return;
             }
-            const auto connected = connected_us_.load();
-            const auto disconnected = disconnected_us_.load();
-            const int64_t online_ms =
-                connected >= 0 && disconnected >= connected ? (disconnected - connected) / 1000 : 0;
-            reconnect.ConnectionClosed(online_ms);
-            delay_ms = reconnect.NextDelayMs(esp_random());
             on_state(CubeeVoiceState::kReconnecting);
-            ESP_LOGW(kTag, "MQTT_RECONNECT delay_ms=%lu online_ms=%lld stable_reset=%d",
-                     static_cast<unsigned long>(delay_ms), static_cast<long long>(online_ms),
-                     online_ms >= 120000);
         }
     }
 
 private:
+    bool StartSession() {
+        cubee_session_config_t config{};
+        config.device_id = identity_.device_id;
+        config.secret = identity_.secret;
+        config.host = identity_.mqtt_host[0] ? identity_.mqtt_host : "mqtt.cubee.chat";
+        config.port = identity_.mqtt_port ? identity_.mqtt_port : 8883;
+        config.ctx = this;
+        config.clock_ms = [](void*) -> uint64_t { return cubee::maintenance::UtcMs(); };
+        config.wake = [](void*) { xEventGroupSetBits(Control().events, kCommand); };
+        config.published = cubee::maintenance::Published;
+        config.on_response = [](void* ctx, const cubee_message_t* m) {
+            return static_cast<DeviceBootstrap*>(ctx)->ReceiveResponse(*m);
+        };
+        if (cubee_session_create(&config, &session_) != CUBEE_OK)
+            return false;
+        auto* device = cubee_session_device(session_);
+        cubee_route_t ota{};
+        ota.type = "ota.switch";
+        ota.handoff = cubee::maintenance::OnOta;
+        if (trace_.Register(device, room_) != CUBEE_OK ||
+            cubee_device_register_command(device, &ota) != CUBEE_OK) {
+            cubee_session_destroy(session_);
+            session_ = nullptr;
+            return false;
+        }
+        cubee::BindSession(session_);
+        UseCubeeSession(session_, []() {
+            ESP_LOGE(kTag, "AUTH_OR_PROTOCOL_REJECTED");
+            xEventGroupSetBits(Control().events, kFatal);
+        });
+        return true;
+    }
+
+    // SDK 完成精确主题、分片和信封校验。只接收本次请求的响应，不在网络任务解析令牌。
+    bool ReceiveResponse(const cubee_message_t& response) {
+        if (strcmp(response.type, "startVoiceSession"))
+            return false;
+        std::lock_guard lock(message_mutex_);
+        if (!awaiting_epoch_ || awaiting_epoch_ != cubee::Session() ||
+            awaiting_id_ != response.req_id || !incoming_.empty())
+            return false;
+        incoming_.assign(response.wire, response.size);
+        xEventGroupSetBits(events_, kResponse);
+        return true;
+    }
+
     // 设置动作只安排一次主任务；共享完成槽独立存活，避免断线销毁后台对象后悬空。
     void ConfigureSpeakerVolumeControl() {
         telemetry_.SetSpeakerVolume(GetCubeeSpeakerVolumeActual());
@@ -255,10 +238,8 @@ private:
         if (!control_req.empty())
             cJSON_AddStringToObject(payload, "reqId", control_req.c_str());
         char body[1024];
-        const std::string topic = "cubee/" + device_id_ + "/event";
-        const bool published =
-            cJSON_PrintPreallocated(root.get(), body, sizeof(body), false) &&
-            esp_mqtt_client_enqueue(client_, topic.c_str(), body, 0, 1, 0, true) >= 0;
+        const bool published = cJSON_PrintPreallocated(root.get(), body, sizeof(body), false) &&
+                               cubee::Send(epoch_, CUBEE_CHANNEL_EVENT, body) == CUBEE_OK;
         ESP_LOGI(kTag, "ROOM_EVENT type=%s code=%s queued=%d", type, code, published);
     }
 
@@ -318,7 +299,6 @@ private:
                 room_.Finish(false, !remote_exit && Control().desired.load() &&
                                         !(failure_bits & (kDisconnected | kFatal)));
                 telemetry_.Poll();
-                room_.Schedule(client_);
                 if (remote_exit || !Control().desired.load()) {
                     PublishRoomEvent("voiceSessionEnded",
                                      remote_exit ? "SESSION_END" : "USER_CANCEL", end_request);
@@ -369,7 +349,6 @@ private:
             UpdateRoomActual();
             room_.Finish(false, !user_exit && !(bits & (kDisconnected | kFatal)));
             telemetry_.Poll();
-            room_.Schedule(client_);
             PublishRoomEvent(user_exit ? "voiceSessionEnded" : "livekitDisconnected",
                              room_idle_expired_ ? "IDLE_TIMEOUT"
                              : remote_exit      ? "SESSION_END"
@@ -388,19 +367,6 @@ private:
             xEventGroupClearBits(events_, kUserChanged | kMediaFailed | kMediaControl | kRemoteEnd);
             on_state(idle_state);
         }
-    }
-
-    // 设备 ID 不能注入 Topic；Broker 只允许主机名，不允许携带 URI 凭据或路径。
-    static bool SafeName(const std::string& value, size_t max, bool hostname) {
-        if (value.empty() || value.size() > max)
-            return false;
-        for (unsigned char ch : value) {
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') || ch == '-' || (!hostname && ch == '_') ||
-                  (hostname && ch == '.')))
-                return false;
-        }
-        return true;
     }
 
     // 启动鉴权前重新同步，RTC 年份有效仍可能保留秒级偏差；复用原 30 秒预算与客户端生命周期。
@@ -465,6 +431,11 @@ private:
     // 属性命令和遥测共用后台调度；NVS 和 MQTT 入队均不占用音频采集任务。
     // 媒体存活期间复用后台等待，100 ms 内观察真实播放与处理退出，不增加任务。
     void PollBackground() {
+        xEventGroupClearBits(events_, kCommand);
+        if (epoch_ != cubee::Session()) {
+            xEventGroupSetBits(events_, kDisconnected);
+            return;
+        }
         xEventGroupClearBits(events_, kMediaControl);
         if (media_) {
             const auto interrupt_source = Control().interrupt_source.exchange(0);
@@ -485,17 +456,12 @@ private:
             }
         }
         UpdateRoomActual();
-        xEventGroupClearBits(events_, kCommand);
-        // 只确认本轮开始前已接收的命令，避免并发入队被误判为空闲。
         if (cubee::maintenance::Activity guard; guard) {
-            const auto snapshot = cubee::maintenance::Snapshot();
-            room_.Poll(client_, Control().desired.load());
-            trace_.Poll(client_);
-            if (!trace_.HasPendingCommand() && !room_.HasPendingCommand())
-                cubee::maintenance::Drained(snapshot);
+            trace_.Poll(epoch_);
+            room_.Poll(Control().desired.load());
         }
         if (!cubee::maintenance::Ready())
-            versions_.Poll(client_);
+            versions_.Poll(epoch_);
         telemetry_.SetVoiceTraceEnabled(trace_.enabled());
         telemetry_.SetSpeakerVolume(GetCubeeSpeakerVolumeActual());
         telemetry_.Poll();
@@ -520,9 +486,8 @@ private:
                 state == CubeeVoiceState::kStreaming || state == CubeeVoiceState::kSpeaking
                     ? 100U
                     : UINT32_MAX;
-            const auto delay_ms =
-                std::min({telemetry_.NextDelayMs(), trace_.NextDelayMs(), versions_.NextDelayMs(),
-                          room_.NextDelayMs(), media_delay});
+            const auto delay_ms = std::min({telemetry_.NextDelayMs(), trace_.NextDelayMs(),
+                                            versions_.NextDelayMs(), media_delay});
             TickType_t delay = std::max<TickType_t>(1, pdMS_TO_TICKS(delay_ms));
             if (timeout != portMAX_DELAY) {
                 const TickType_t spent = xTaskGetTickCount() - start;
@@ -542,11 +507,35 @@ private:
 
     // 有界重发原请求，只接受匹配的非 retained 响应，不输出原始报文或 token。
     bool RequestConnection(cubee::VoiceConnection& connection) {
+        const bool result = WaitForConnection(connection);
+        std::lock_guard lock(message_mutex_);
+        awaiting_epoch_ = 0;
+        incoming_.clear();
+        return result;
+    }
+
+    bool WaitForConnection(cubee::VoiceConnection& connection) {
         for (unsigned retry = 0; retry < 3; ++retry) {
-            xEventGroupClearBits(events_, kResponse);
-            if (esp_mqtt_client_publish(client_, request_topic_.c_str(), request_.data(),
-                                        request_.size(), 1, 0) < 0)
-                return false;
+            {
+                std::lock_guard lock(message_mutex_);
+                incoming_.clear();
+                awaiting_id_ = request_id_;
+                awaiting_epoch_ = epoch_;
+                xEventGroupClearBits(events_, kResponse);
+            }
+            const auto sent = cubee::Send(epoch_, CUBEE_CHANNEL_REQUEST, request_.c_str());
+            if (sent != CUBEE_OK) {
+                if (epoch_ != cubee::Session()) {
+                    xEventGroupSetBits(events_, kDisconnected);
+                    return false;
+                }
+                // 诊断/遥测短暂占用发送配额时沿用本次请求，等待后有界重投。
+                if (sent != CUBEE_FULL || !Control().desired.load())
+                    return false;
+                if (Wait(kUserChanged, 200) & (kDisconnected | kFatal | kUserChanged))
+                    return false;
+                continue;
+            }
             ESP_LOGI(kTag, "SESSION_REQUEST retry=%u", retry);
             TickType_t start = xTaskGetTickCount();
             while (xTaskGetTickCount() - start < pdMS_TO_TICKS(10000)) {
@@ -578,152 +567,20 @@ private:
         return false;
     }
 
-    // MQTT 回调只记录传输事实；SUBACK 或认证拒绝停止快速重试。
-    static void OnEvent(void* context, esp_event_base_t, int32_t id, void* data) {
-        auto* self = static_cast<DeviceBootstrap*>(context);
-        auto* event = static_cast<esp_mqtt_event_t*>(data);
-        if (id == MQTT_EVENT_CONNECTED) {
-            self->connected_us_.store(esp_timer_get_time());
-            // 在同一 MQTT 任务内分配订阅 ID，SUBACK 只能在回调返回后处理。
-            // 不跨任务持锁调用 MQTT API，避免与客户端内部锁产生锁顺序反转。
-            self->resp_id_ =
-                esp_mqtt_client_subscribe_single(event->client, self->response_topic_.c_str(), 1);
-            self->cmd_id_ =
-                esp_mqtt_client_subscribe_single(event->client, self->command_topic_.c_str(), 1);
-            if (self->resp_id_ <= 0 || self->cmd_id_ <= 0) {
-                xEventGroupSetBits(self->events_, kFatal);
-            }
-            xEventGroupSetBits(self->events_, kConnected);
-        } else if (id == MQTT_EVENT_DISCONNECTED || id == MQTT_EVENT_ERROR) {
-            cubee::maintenance::Offline();
-            // ERROR 常先于 DISCONNECTED；只保存首次故障时刻，排除媒体清理耗时。
-            int64_t unset = -1;
-            self->disconnected_us_.compare_exchange_strong(unset, esp_timer_get_time());
-            if (id == MQTT_EVENT_ERROR && event->error_handle &&
-                event->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
-                const auto code = event->error_handle->connect_return_code;
-                // 服务端暂不可用属于可恢复故障；身份、凭据和协议拒绝等待人工处理。
-                if (code != MQTT_CONNECTION_REFUSE_SERVER_UNAVAILABLE)
-                    xEventGroupSetBits(self->events_, kFatal);
-                ESP_LOGW(kTag, "MQTT_CONNECT_REFUSED code=%d retryable=%d", static_cast<int>(code),
-                         code == MQTT_CONNECTION_REFUSE_SERVER_UNAVAILABLE);
-            }
-            xEventGroupSetBits(self->events_, kDisconnected);
-        } else if (id == MQTT_EVENT_SUBSCRIBED) {
-            if (event->msg_id != self->cmd_id_ && event->msg_id != self->resp_id_)
-                return;
-            if (event->data_len != 1 || !event->data ||
-                static_cast<unsigned char>(event->data[0]) != 1) {
-                xEventGroupSetBits(self->events_, kFatal);
-                return;
-            }
-            if (event->msg_id == self->cmd_id_)
-                self->cmd_ack_ = true;
-            if (event->msg_id == self->resp_id_)
-                self->resp_ack_ = true;
-            if (self->cmd_ack_ && self->resp_ack_)
-                xEventGroupSetBits(self->events_, kSubscribed);
-        } else if (id == MQTT_EVENT_DATA) {
-            self->Receive(*event);
-        } else if (id == MQTT_USER_EVENT && event->data == reinterpret_cast<char*>(&self->room_)) {
-            self->room_.Flush(event->client);
-        } else if (id == MQTT_USER_EVENT) {
-            cubee::maintenance::Dispatch(event);
-        } else if (id == MQTT_EVENT_PUBLISHED || id == MQTT_EVENT_DELETED) {
-            cubee::maintenance::Published(event->msg_id, id == MQTT_EVENT_DELETED);
-            self->room_.Published(event->msg_id, id == MQTT_EVENT_DELETED);
-            xEventGroupSetBits(self->events_, kCommand);
-        }
-    }
-
-    // 单个组装区复用响应与命令；OTA 与响应最多 8 KiB，普通语音属性仍限制为 1 KiB。
-    void Receive(const esp_mqtt_event_t& event) {
-        std::string command;
-        {
-            std::lock_guard lock(message_mutex_);
-            if (event.current_data_offset == 0) {
-                assembling_.clear();
-                expected_bytes_ = 0;
-                if (event.retain || !event.topic || event.topic_len < 0 ||
-                    event.total_data_len <= 0)
-                    return;
-                const std::string_view topic(event.topic, event.topic_len);
-                assembling_command_ = topic == command_topic_;
-                if (!assembling_command_ && topic != response_topic_)
-                    return;
-                if (static_cast<size_t>(event.total_data_len) > kMaxMessageBytes)
-                    return;
-                expected_bytes_ = event.total_data_len;
-            }
-            if (event.retain || !expected_bytes_ || event.total_data_len < 0 ||
-                static_cast<size_t>(event.total_data_len) != expected_bytes_ ||
-                event.data_len < 0 || event.current_data_offset < 0 ||
-                static_cast<size_t>(event.current_data_offset) != assembling_.size() ||
-                static_cast<size_t>(event.data_len) > expected_bytes_ - assembling_.size() ||
-                (!event.data && event.data_len)) {
-                assembling_.clear();
-                expected_bytes_ = 0;
-                return;
-            }
-            if (event.data_len)
-                assembling_.append(event.data, event.data_len);
-            if (assembling_.size() == expected_bytes_) {
-                if (assembling_command_) {
-                    command.swap(assembling_);
-                } else if (incoming_.empty()) {
-                    incoming_.swap(assembling_);
-                    xEventGroupSetBits(events_, kResponse);
-                }
-                assembling_.clear();
-                expected_bytes_ = 0;
-            }
-        }
-        // 释放组装锁后才可能进入 MQTT 入队，避免与客户端锁顺序反转。
-        if (command.empty())
-            return;
-        cubee::maintenance::Activity guard;
-        if (cubee::maintenance::Route(command, client_, guard))
-            return;
-        if (trace_.Submit(command, client_)) {
-            cubee::maintenance::Submitted();
-            room_.Schedule(client_);
-            xEventGroupSetBits(events_, kCommand);
-        }
-    }
-
-    // 必须在非 MQTT 回调任务停止并销毁客户端，之后才清理共享接收状态。
-    void StopClient() {
-        cubee::maintenance::Detach();
-        versions_.Disconnect();
-        trace_.Disconnect();
-        room_.Disconnect();
-        telemetry_.Disconnect();
-        if (client_) {
-            esp_mqtt_client_stop(client_);
-            esp_mqtt_client_destroy(client_);
-            cubee::maintenance::Stopped();
-            client_ = nullptr;
-        }
-        cmd_ack_ = resp_ack_ = false;
-        connection_ = {};
-    }
-
     EventGroupHandle_t events_ = nullptr;
-    esp_mqtt_client_handle_t client_ = nullptr;
-    std::string device_id_, secret_, host_, request_id_, request_;
-    std::string request_topic_, response_topic_, command_topic_;
+    cubee_identity_t identity_{};
+    cubee_session_t* session_ = nullptr;
+    uint64_t epoch_ = 0;
+    std::string device_id_, request_id_, request_;
     std::mutex message_mutex_;
-    std::string incoming_, assembling_;
-    size_t expected_bytes_ = 0;
-    std::atomic<int> cmd_id_{-1}, resp_id_{-1};
-    std::atomic<int64_t> connected_us_{-1}, disconnected_us_{-1};
-    bool cmd_ack_ = false, resp_ack_ = false;
+    uint64_t awaiting_epoch_ = 0;
+    std::string awaiting_id_, incoming_;
     cubee::VoiceConnection connection_;
     cubee::RssiTelemetry telemetry_;
     cubee::VoiceTraceControl trace_;
     cubee::VoiceRoomControl room_;
     cubee::VersionTelemetry versions_;
-    bool assembling_command_ = false, session_trace_enabled_ = false;
+    bool session_trace_enabled_ = false;
     cubee::LivekitUplink* media_ = nullptr;  // Run 的局部对象活到所有等待退出。
     std::function<void(CubeeVoiceState)> on_media_state_;
     int64_t last_dialogue_us_ = 0;
@@ -760,8 +617,8 @@ static void UpdateVoiceState(AudioService& audio, CubeeVoiceState state) {
 
 // 后台工作者在故障后也保留显式重试入口，绝不无限重复失败的认证请求。
 void RunCubeeDeviceBootstrap(AudioService& audio) {
+    static DeviceBootstrap bootstrap;
     while (Control().events) {
-        DeviceBootstrap bootstrap;
         bootstrap.Run(audio, [&audio](CubeeVoiceState state) { UpdateVoiceState(audio, state); });
         if (GetCubeeVoiceState() == CubeeVoiceState::kMissingIdentity) {
             vTaskSuspend(nullptr);
@@ -780,7 +637,8 @@ void ProcessVolumeCommand() {
         std::lock_guard lock(volume_mutex);
         task.swap(volume_task);
     }
-    if (task) task();
+    if (task)
+        task();
 }
 
 // 重复属性写入已达到的目标不重新建会，主任务与 MQTT 都只投递最新意图。
